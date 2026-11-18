@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +45,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -505,8 +507,89 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		policy := &sriovv1.SriovNetworkNodePolicy{}
 		Expect(directClient.Get(ctx, key, policy)).To(Succeed())
 		Expect(policy.Spec.EswitchMode).To(Equal(sriovv1.ESwithModeLegacy))
+		Expect(policy.Spec.DevlinkParams.Params).To(BeEmpty())
 		key.Name += unusedPolicySuffix
 		Expect(apierrors.IsNotFound(directClient.Get(ctx, key, policy))).To(BeTrue())
+	})
+
+	It("preserves a user-defined primary policy during reconcile and cleanup", func() {
+		r := NewSpectrumXRailPoolConfigHostFlowsReconciler(directClient, scheme.Scheme, nil, nil, localNodeName)
+		rail := v1alpha2.RailTopology{Name: "rail0", MTU: 9000, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf0"}}}
+		rpc := &v1alpha2.SpectrumXRailPoolConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: testNS},
+			Spec: v1alpha2.SpectrumXRailPoolConfigSpec{
+				NodeSelector: map[string]string{"spectrumx-pool": poolLabelValue}, NumVfs: 2,
+			},
+		}
+		userPolicy := r.generateSRIOVNetworkNodePolicy(ctx, &rpc.Spec, &rail, rail.Name, rail.Name, []string{"pf9"}, 8, false, testNS)
+		// Pool labels alone do not establish controller ownership.
+		userPolicy.Labels = map[string]string{labelOwnerName: rpc.Name, labelRailTopologyName: rail.Name}
+		Expect(directClient.Create(ctx, userPolicy, client.FieldOwner("user"))).To(Succeed())
+
+		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(MatchError(errPolicyNotOwned))
+		Expect(r.deleteRailTopologyResources(ctx, rpc, rail.Name)).To(Succeed())
+
+		got := &sriovv1.SriovNetworkNodePolicy{}
+		Expect(directClient.Get(ctx, client.ObjectKeyFromObject(userPolicy), got)).To(Succeed())
+		Expect(got.ResourceVersion).To(Equal(userPolicy.ResourceVersion))
+	})
+
+	It("does not overwrite a primary policy created after the ownership check", func() {
+		r := NewSpectrumXRailPoolConfigHostFlowsReconciler(directClient, scheme.Scheme, nil, nil, localNodeName)
+		rail := v1alpha2.RailTopology{Name: "rail0", MTU: 9000, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf0"}}}
+		rpc := &v1alpha2.SpectrumXRailPoolConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: testNS},
+			Spec: v1alpha2.SpectrumXRailPoolConfigSpec{
+				NodeSelector: map[string]string{"spectrumx-pool": poolLabelValue}, NumVfs: 2,
+			},
+		}
+		userPolicy := r.generateSRIOVNetworkNodePolicy(ctx, &rpc.Spec, &rail, rail.Name, rail.Name, []string{"pf9"}, 8, false, testNS)
+		key := client.ObjectKeyFromObject(userPolicy)
+		r.reader = interceptor.NewClient(fake.NewClientBuilder().WithScheme(scheme.Scheme).Build(), interceptor.Funcs{
+			Get: func(ctx context.Context, _ client.WithWatch, name client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				err := directClient.Get(ctx, name, obj, opts...)
+				if _, isPolicy := obj.(*sriovv1.SriovNetworkNodePolicy); isPolicy && name == key && apierrors.IsNotFound(err) {
+					Expect(directClient.Create(ctx, userPolicy, client.FieldOwner("user"))).To(Succeed())
+				}
+				return err
+			},
+		})
+
+		Expect(apierrors.IsAlreadyExists(r.reconcileRailTopology(ctx, rpc, rail))).To(BeTrue())
+		got := &sriovv1.SriovNetworkNodePolicy{}
+		Expect(directClient.Get(ctx, key, got)).To(Succeed())
+		Expect(got.ResourceVersion).To(Equal(userPolicy.ResourceVersion))
+	})
+
+	It("propagates a primary policy read failure and deletes the owned policy on retry", func() {
+		r := NewSpectrumXRailPoolConfigHostFlowsReconciler(directClient, scheme.Scheme, nil, nil, localNodeName)
+		rail := v1alpha2.RailTopology{Name: "rail0", MTU: 9000, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf0"}}}
+		rpc := &v1alpha2.SpectrumXRailPoolConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: testNS},
+			Spec: v1alpha2.SpectrumXRailPoolConfigSpec{
+				NodeSelector: map[string]string{"spectrumx-pool": poolLabelValue}, NumVfs: 2,
+			},
+		}
+		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		key := client.ObjectKey{Namespace: testNS, Name: rail.Name}
+		readErr := errors.New("temporary API read failure")
+		r.reader = interceptor.NewClient(fake.NewClientBuilder().WithScheme(scheme.Scheme).Build(), interceptor.Funcs{
+			Get: func(ctx context.Context, _ client.WithWatch, name client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, isPolicy := obj.(*sriovv1.SriovNetworkNodePolicy); isPolicy && name == key {
+					return readErr
+				}
+				return directClient.Get(ctx, name, obj, opts...)
+			},
+		})
+
+		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(MatchError(readErr))
+		Expect(r.deleteRailTopologyResources(ctx, rpc, rail.Name)).To(MatchError(readErr))
+		Expect(directClient.Get(ctx, key, &sriovv1.SriovNetworkNodePolicy{})).To(Succeed())
+
+		r.reader = directClient
+		Expect(r.deleteRailTopologyResources(ctx, rpc, rail.Name)).To(Succeed())
+		Expect(apierrors.IsNotFound(directClient.Get(ctx, key, &sriovv1.SriovNetworkNodePolicy{}))).To(BeTrue())
+		Expect(r.deleteRailTopologyResources(ctx, rpc, rail.Name)).To(Succeed())
 	})
 
 	It("moves owned SR-IOV selectors off the old nodes when a plan-backed pool becomes empty", func() {

@@ -47,7 +47,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	kscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/util/csaupgrade"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -327,16 +329,24 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) applyPoolConfig(ctx context
 // The SR-IOV types encode empty value structs even with omitempty. On a
 // mode switch, apply must omit these fields to remove their previous values.
 // An empty OVS object can also default hw-offload back to true.
+func sriovConfigForWrite(desired client.Object, untrusted bool) (client.Object, error) {
+	if !untrusted {
+		return desired, nil
+	}
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(desired)
+	if err != nil {
+		return nil, err
+	}
+	for _, field := range []string{"ovsHardwareOffloadConfig", "devlinkParams", "bridge"} {
+		uns.RemoveNestedField(obj, "spec", field)
+	}
+	return &uns.Unstructured{Object: obj}, nil
+}
+
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) applySriovConfig(ctx context.Context, desired client.Object, untrusted bool) error {
-	if untrusted {
-		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(desired)
-		if err != nil {
-			return err
-		}
-		for _, field := range []string{"ovsHardwareOffloadConfig", "devlinkParams", "bridge"} {
-			uns.RemoveNestedField(obj, "spec", field)
-		}
-		desired = &uns.Unstructured{Object: obj}
+	desired, err := sriovConfigForWrite(desired, untrusted)
+	if err != nil {
+		return err
 	}
 	if err := r.Patch(ctx, desired, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil { //nolint:staticcheck // No typed apply configurations for these CRDs.
 		return fmt.Errorf("error while patching %s %s: %w", desired.GetObjectKind().GroupVersionKind().String(), client.ObjectKeyFromObject(desired), err)
@@ -470,13 +480,18 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 		ownerLabels[labelMultiplane] = labelMultiplaneValue
 	}
 
+	// Do not override a user-defined policy that happens to have the same name.
+	existingPolicy, err := r.getControllerOwnedPolicy(ctx, client.ObjectKey{Namespace: namespace, Name: rt.Name})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+
 	// Primary policy: first PF with numVfs VFs for GPU-to-GPU RDMA traffic.
 	log.V(1).Info("generating primary SriovNetworkNodePolicy", "railTopology", rt.Name, "pf", firstPF, "numVfs", spec.NumVfs)
 	policy := r.generateSRIOVNetworkNodePolicy(ctx, spec, &rt, rt.Name, rt.Name, []string{firstPF}, spec.NumVfs, isMultiplane, namespace)
 	policy.Labels = ownerLabels
 
-	log.V(1).Info("patching primary SriovNetworkNodePolicy", "name", policy.Name)
-	if err := r.applySriovConfig(ctx, policy, spec.UntrustedHost); err != nil {
+	if err := r.writePrimaryPolicy(ctx, policy, existingPolicy, spec.UntrustedHost); err != nil {
 		return err
 	}
 
@@ -485,6 +500,8 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 	// That's a temporary solution until SR-IOV Operator and Device plugin can't support empty resource name
 	// to proceed a configuration without exposing resources to users.
 	if len(remainingPFs) > 0 {
+		// NOTE: unlike the primary policy, no user-ownership check is done here. We assume nobody
+		// creates a SriovNetworkNodePolicy with the "-unused" suffix, so it is safe to force-apply.
 		log.V(1).Info("generating secondary SriovNetworkNodePolicy for remaining PFs", "railTopology", rt.Name, "pfs", remainingPFs)
 		secondaryPolicy := r.generateSRIOVNetworkNodePolicy(ctx, spec, &rt, rt.Name+unusedPolicySuffix, rt.Name+unusedPolicySuffix, remainingPFs, 1, true, namespace)
 		secondaryPolicy.Labels = ownerLabels
@@ -523,6 +540,39 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 	}
 	log.V(1).Info("reconcileRailTopology completed", "railTopology", rt.Name)
 	return nil
+}
+
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) writePrimaryPolicy(
+	ctx context.Context, desired, existing *sriovv1.SriovNetworkNodePolicy, untrusted bool,
+) error {
+	key := client.ObjectKeyFromObject(desired)
+	manager := SpectrumXRailPoolConfigControllerName
+	if existing == nil {
+		// Create atomically rejects a policy created after the ownership check.
+		obj, err := sriovConfigForWrite(desired, untrusted)
+		if err != nil {
+			return err
+		}
+		if err := r.Create(ctx, obj, client.FieldOwner(manager)); err != nil {
+			return fmt.Errorf("failed to create primary SriovNetworkNodePolicy %s: %w", key, err)
+		}
+		return nil
+	}
+
+	// Create records an Update field manager. Transfer its fields to Apply
+	// so omission still clears trusted-host settings on a mode switch.
+	upgrade, err := csaupgrade.UpgradeManagedFieldsPatch(existing, sets.New(manager), manager)
+	if err != nil {
+		return fmt.Errorf("failed to prepare primary SriovNetworkNodePolicy %s for apply: %w", key, err)
+	}
+	if upgrade != nil {
+		if err := r.Patch(ctx, existing, client.RawPatch(types.JSONPatchType, upgrade)); err != nil {
+			return fmt.Errorf("failed to upgrade ownership of primary SriovNetworkNodePolicy %s: %w", key, err)
+		}
+	}
+	// Fail if the policy changed after the ownership check or upgrade.
+	desired.ResourceVersion = existing.ResourceVersion
+	return r.applySriovConfig(ctx, desired, untrusted)
 }
 
 type railNetwork interface {
@@ -1079,10 +1129,16 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) deleteRailTopologyResources
 	for _, name := range []string{rtName + unusedPolicySuffix, rtName} {
 		policy := &sriovv1.SriovNetworkNodePolicy{}
 		key.Name = name
-		if err := r.reader.Get(ctx, key, policy); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
+		var err error
+		if name == rtName {
+			policy, err = r.getControllerOwnedPolicy(ctx, key)
+		} else {
+			err = r.reader.Get(ctx, key, policy)
+		}
+		switch {
+		case apierrors.IsNotFound(err), errors.Is(err, errPolicyNotOwned):
+			continue
+		case err != nil:
 			return err
 		}
 		if policy.Labels[labelOwnerName] == rpc.Name && cmp.Or(policy.Labels[labelRailTopologyName], policy.Name) == rtName {
@@ -1374,6 +1430,28 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) generateSRIOVNetworkPoolCon
 
 	log.FromContext(ctx).V(1).Info("generated SriovNetworkPoolConfig", "object", nodePool)
 	return nodePool
+}
+
+var errPolicyNotOwned = errors.New("SriovNetworkNodePolicy is not owned by the controller")
+
+// getControllerOwnedPolicy distinguishes a missing policy, an ownership mismatch and a read failure.
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) getControllerOwnedPolicy(
+	ctx context.Context, key client.ObjectKey,
+) (*sriovv1.SriovNetworkNodePolicy, error) {
+	existing := &sriovv1.SriovNetworkNodePolicy{}
+	if err := r.reader.Get(ctx, key, existing); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("failed to get SriovNetworkNodePolicy %s: %w", key, err)
+	}
+	for _, mf := range existing.GetManagedFields() {
+		if mf.Manager == SpectrumXRailPoolConfigControllerName {
+			return existing, nil
+		}
+	}
+	return nil, fmt.Errorf("SriovNetworkNodePolicy %s already exists and is not owned by %s: %w",
+		key, SpectrumXRailPoolConfigControllerName, errPolicyNotOwned)
 }
 
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) generateSRIOVNetworkNodePolicy(
