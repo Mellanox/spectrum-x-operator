@@ -4,7 +4,7 @@
 
 The shared `DMSPlanParams` kind is namespaced (`dms.nvidia.com/v1alpha1`).
 Its `blueprintRef` names a same-namespace ConfigMap containing structured YAML
-in `data["blueprint.yaml"]`. Spectrum-X Operator installs its CRD and will own
+in `data["blueprint.yaml"]`. Spectrum-X Operator installs its CRD and owns
 host target-map reconciliation. The schema comes from GitLab dms-blueprints-lib
 revision `b3e704e5073569c306c2ae2bc37afd6732bbf058`, `lib/api`.
 
@@ -23,6 +23,7 @@ must be replaced with the intended device mapping before use.
 SpectrumXRailPoolConfig references a plan in its own namespace with
 `spec.dmsPlanParamsRef`.
 
-During the API-only stage, pool manifests must include `dmsPlanParamsRef: ""`.
-Admission rejects a missing field or a nonempty reference. The dependent library
-integration enables named plan references.
+Pool manifests must include `dmsPlanParamsRef`. Set it to the name of a
+same-namespace plan to use the planner's xplane configuration, or to `""`
+to use the existing OVS configuration. NCO selects the same plan by name with
+`spec.planRef` on a NicConfigurationTemplate in that namespace.

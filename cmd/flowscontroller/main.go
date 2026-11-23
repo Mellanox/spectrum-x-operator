@@ -22,6 +22,7 @@ import (
 	"os"
 	"time"
 
+	dmsv1 "github.com/Mellanox/dms-lib/api/v1alpha1"
 	spectrumxv1alpha2 "github.com/Mellanox/spectrum-x-operator/api/v1alpha2"
 	"github.com/Mellanox/spectrum-x-operator/internal/controller"
 	"github.com/Mellanox/spectrum-x-operator/internal/vfstatefollower"
@@ -56,6 +57,7 @@ func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(spectrumxv1alpha2.AddToScheme(scheme))
 	utilruntime.Must(sriovv1.AddToScheme(scheme))
+	utilruntime.Must(dmsv1.AddToScheme(scheme))
 	//+kubebuilder:scaffold:scheme
 }
 
@@ -135,7 +137,11 @@ func main() {
 		ovsWatcherHostFlows <- event.GenericEvent{}
 	}, nil)
 
-	execAPI := &exec.Exec{}
+	planReconciler := controller.NewDMSPlanParamsReconciler(mgr.GetClient(), mgr.GetAPIReader(), Options.NodeName)
+	if err = planReconciler.SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "DMSPlanParams")
+		os.Exit(1)
+	}
 
 	hostManager, err := sriovhost.NewDefaultHostManager()
 	if err != nil {
@@ -146,7 +152,7 @@ func main() {
 	hostFlowsReconciler := controller.NewSpectrumXRailPoolConfigHostFlowsReconciler(
 		mgr.GetClient(),
 		mgr.GetScheme(),
-		execAPI,
+		&exec.Exec{},
 		hostManager,
 		Options.NodeName,
 	)

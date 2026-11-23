@@ -56,9 +56,9 @@ type RailTopology struct {
 }
 
 // SpectrumXRailPoolConfigSpec defines the desired state of SpectrumXRailPoolConfig.
-// +kubebuilder:validation:XValidation:rule="size(self.dmsPlanParamsRef) == 0",message="dmsPlanParamsRef requires DMS library integration"
 type SpectrumXRailPoolConfigSpec struct {
-	// DMSPlanParamsRef selects same-namespace DMS plan parameters; enabled with the library integration.
+	// DMSPlanParamsRef selects the same-namespace DMS plan supplying xplane configuration.
+	// An empty string selects the existing OVS-based configuration.
 	// +required
 	DMSPlanParamsRef string `json:"dmsPlanParamsRef"`
 	// +kubebuilder:default:=true

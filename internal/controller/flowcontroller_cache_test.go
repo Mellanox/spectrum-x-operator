@@ -494,10 +494,10 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 			},
 		}
 
-		// deployXplane resolves manifests/state-xplane relative to repo root; verify bridge creation directly
-		// through configureXPlane up to deployXplane by confirming ovs-vsctl ran for br-xplane despite remoteNode
-		// having no SriovNetworkNodeState in the cluster or cache.
-		_ = reconciler.configureXPlane(ctx, rpc, &rpc.Spec, &rt, testNS)
+		// A peer without a cached SriovNetworkNodeState must not block local bridges.
+		ready, err := reconciler.configureXPlane(ctx, &rpc.Spec, &rt, testNS)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ready).To(BeTrue())
 		Expect(ovsCommands).NotTo(BeEmpty())
 	})
 

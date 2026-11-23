@@ -7,21 +7,22 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - events
-  verbs:
-  - create
-  - get
-  - patch
-  - update
-- apiGroups:
-  - ""
-  resources:
+  - configmaps
   - nodes
   - pods
   verbs:
   - get
   - list
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - get
+  - patch
+  - update
 - apiGroups:
   - apps
   resources:
@@ -44,6 +45,22 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - dms.nvidia.com
+  resources:
+  - dmsplanparams
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - dms.nvidia.com
+  resources:
+  - dmsplanparams/status
+  verbs:
+  - get
+  - patch
+  - update
 - apiGroups:
   - nv-ipam.nvidia.com
   resources:
