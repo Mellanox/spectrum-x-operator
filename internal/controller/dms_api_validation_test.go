@@ -41,10 +41,9 @@ var _ = Describe("DMS plan API admission", func() {
 			To(MatchError(ContainSubstring("spec.dmsPlanParamsRef: Required value")))
 	})
 
-	It("rejects a plan reference until library execution is available", func() {
+	It("accepts a named plan reference", func() {
 		pool.Spec.DMSPlanParamsRef = "plan"
-		Expect(k8sClient.Create(ctx, pool, client.DryRunAll)).
-			To(MatchError(ContainSubstring("dmsPlanParamsRef requires DMS library integration")))
+		Expect(k8sClient.Create(ctx, pool, client.DryRunAll)).To(Succeed())
 	})
 })
 
