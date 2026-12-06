@@ -138,5 +138,5 @@ type SpectrumXRailPoolConfigList struct {
 }
 
 func init() {
-	SchemeBuilder.Register(&SpectrumXRailPoolConfig{}, &SpectrumXRailPoolConfigList{})
+	Register(&SpectrumXRailPoolConfig{}, &SpectrumXRailPoolConfigList{})
 }
