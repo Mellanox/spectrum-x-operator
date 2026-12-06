@@ -240,7 +240,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) applyPoolConfig(ctx context
 	poolConfig.SetGroupVersionKind(sriovv1.GroupVersion.WithKind(sriovNetworkPoolConfig))
 	poolConfig.Labels = map[string]string{labelOwnerName: rpc.Name}
 	log.V(1).Info("patching SriovNetworkPoolConfig", "name", poolConfig.Name)
-	if err := r.Patch(ctx, poolConfig, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil {
+	if err := r.Patch(ctx, poolConfig, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil { //nolint:staticcheck // typed Apply() requires ApplyConfigurations, not available for these CRD types
 		return fmt.Errorf("error while patching %s %s: %w", poolConfig.GetObjectKind().GroupVersionKind().String(), client.ObjectKeyFromObject(poolConfig), err)
 	}
 	return nil
@@ -348,7 +348,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 	policy.Labels = ownerLabels
 
 	log.V(1).Info("patching primary SriovNetworkNodePolicy", "name", policy.Name)
-	if err := r.Patch(ctx, policy, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil {
+	if err := r.Patch(ctx, policy, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil { //nolint:staticcheck // typed Apply() requires ApplyConfigurations, not available for these CRD types
 		return fmt.Errorf("error while patching %s %s: %w", policy.GetObjectKind().GroupVersionKind().String(), client.ObjectKeyFromObject(policy), err)
 	}
 
@@ -361,7 +361,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 		secondaryPolicy := r.generateSRIOVNetworkNodePolicy(ctx, spec, &rt, rt.Name+unusedPolicySuffix, rt.Name+unusedPolicySuffix, remainingPFs, 1, true, namespace)
 		secondaryPolicy.Labels = ownerLabels
 		log.V(1).Info("patching secondary SriovNetworkNodePolicy", "name", secondaryPolicy.Name)
-		if err := r.Patch(ctx, secondaryPolicy, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil {
+		if err := r.Patch(ctx, secondaryPolicy, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil { //nolint:staticcheck // typed Apply() requires ApplyConfigurations, not available for these CRD types
 			return fmt.Errorf("error while patching %s %s: %w", secondaryPolicy.GetObjectKind().GroupVersionKind().String(), client.ObjectKeyFromObject(secondaryPolicy), err)
 		}
 	}
@@ -385,7 +385,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 	ovsNetwork.SetGroupVersionKind(sriovv1.GroupVersion.WithKind(sriovOVSNetworkType))
 	ovsNetwork.Labels = ownerLabels
 	log.V(1).Info("patching OVSNetwork", "name", ovsNetwork.Name, "addBridge", addBridge)
-	if err := r.Patch(ctx, ovsNetwork, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil {
+	if err := r.Patch(ctx, ovsNetwork, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil { //nolint:staticcheck // typed Apply() requires ApplyConfigurations, not available for these CRD types
 		return fmt.Errorf("error while patching %s %s: %w", ovsNetwork.GetObjectKind().GroupVersionKind().String(), client.ObjectKeyFromObject(ovsNetwork), err)
 	}
 
