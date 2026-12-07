@@ -51,6 +51,11 @@ RUN apt update -o Acquire::AllowInsecureRepositories=true || true && apt install
     iproute2 \
     iputils-ping
 
+# Pull in the Ubuntu security fixes for packages inherited from the base image
+# (libpcre2-8-0 CVE-2026-86145 et al., libbrotli1 CVE-2026-111497, apt CVE-2026-109518).
+# --only-upgrade never installs anything that is not already present.
+RUN apt install -y --allow-unauthenticated --only-upgrade apt libapt-pkg6.0t64 libpcre2-8-0 libbrotli1
+
 # Remove DOCA-Host unneeded collectx packages from base image
 RUN dpkg --purge collectx || apt-get remove --purge -y collectx || true && \
     rm -f /usr/share/doca-host-*/repo/pool/collectx*.deb
