@@ -45,11 +45,40 @@ RUN --mount=type=cache,target=/go/pkg/mod/ GO_GCFLAGS=${GCFLAGS} make build && \
 
 FROM $UBUNTU_STIG_BASE_IMAGE
 
+ARG CVE_UPDATES_UBUNTU
+
 RUN apt update && apt install -y \
     iproute2 \
     iputils-ping \
     openvswitch-switch \
     openvswitch-common
+
+# Ubuntu counterpart of the RHEL CVE_UPDATES_RHEL handling: upgrade only the listed packages, and only
+# when they are installed and a newer version is actually available (--only-upgrade never installs
+# anything new). Packages that are not installed or already current are skipped; a failing availability
+# check (e.g. unmet dependencies) fails the build rather than being treated as "no update".
+RUN if [ -n "${CVE_UPDATES_UBUNTU}" ]; then \
+        set -e; \
+        apt-get update; \
+        updates=""; \
+        for pkg in ${CVE_UPDATES_UBUNTU}; do \
+            if ! dpkg -s "${pkg}" 2>/dev/null | grep -q '^Status: install ok installed'; then \
+                echo "CVE update skipped: ${pkg} is not installed"; \
+                continue; \
+            fi; \
+            sim=$(apt-get -s install --only-upgrade "${pkg}"); \
+            if printf '%s\n' "${sim}" | grep -q '^Inst '; then \
+                updates="${updates} ${pkg}"; \
+            else \
+                echo "CVE update skipped: no update available for ${pkg}"; \
+            fi; \
+        done; \
+        if [ -n "${updates}" ]; then \
+            echo "CVE updates applied to:${updates}"; \
+            apt-get install -y --only-upgrade ${updates}; \
+        fi; \
+        apt-get clean; \
+    fi
 
 # Remove DOCA-Host unneeded collectx packages from base image
 RUN dpkg --purge collectx || apt-get remove --purge -y collectx || true && \

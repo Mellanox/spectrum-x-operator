@@ -50,6 +50,7 @@ variables: # additional variables defined at the gitlab group scope
   OPERATOR_IMAGE_NAME: spectrum-x-operator-stig-fips
   GOV_READY_POLICY_FILE_PATH: pulse-scan-policies/prodsec_approved_govready_release_policy.json
   CVE_UPDATES_RHEL: "openssl openssl-libs python3 python3-libs python3-urllib3 glib2 util-linux libnghttp2 vim-minimal libarchive"
+  CVE_UPDATES_UBUNTU: "apt libapt-pkg6.0t64 libbrotli1 libpcre2-8-0"
 
 # Common job template for building STIG images
 .build-stig-image:
@@ -148,6 +149,7 @@ build-operator-stig-image:
         --secret id=stig_script,src=/tmp/stig-scripts/stig-fixer.sh \
         --build-arg GOPROXY=$GOPROXY \
         --build-arg UBUNTU_STIG_BASE_IMAGE=$UBUNTU_STIG_BASE_IMAGE \
+        --build-arg CVE_UPDATES_UBUNTU="$CVE_UPDATES_UBUNTU" \
         --file      Dockerfile.stig-ubuntu \
         --tag       $DOCKER_REGISTRY/$OPERATOR_IMAGE_NAME:$UBUNTU_DOCKER_TAG \
         .
