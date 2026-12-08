@@ -140,13 +140,13 @@ spec:
                   Defaults to true when not set.
                 type: boolean
             required:
+            - dmsPlanParamsRef
             - numVfs
             - railTopology
             type: object
             x-kubernetes-validations:
             - message: dmsPlanParamsRef requires DMS library integration
-              rule: '!has(self.dmsPlanParamsRef) || size(self.dmsPlanParamsRef) ==
-                0'
+              rule: size(self.dmsPlanParamsRef) == 0
           status:
             description: SpectrumXRailPoolConfigStatus defines the observed state
               of SpectrumXRailPoolConfig.
