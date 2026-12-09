@@ -56,7 +56,11 @@ type RailTopology struct {
 }
 
 // SpectrumXRailPoolConfigSpec defines the desired state of SpectrumXRailPoolConfig.
+// +kubebuilder:validation:XValidation:rule="size(self.dmsPlanParamsRef) == 0",message="dmsPlanParamsRef requires DMS library integration"
 type SpectrumXRailPoolConfigSpec struct {
+	// DMSPlanParamsRef selects same-namespace DMS plan parameters; enabled with the library integration.
+	// +required
+	DMSPlanParamsRef string `json:"dmsPlanParamsRef"`
 	// +kubebuilder:default:=true
 	DraEnabled bool `json:"draEnabled,omitempty"`
 	// VFStateFollow enables mirroring the PF carrier state to VF representors.

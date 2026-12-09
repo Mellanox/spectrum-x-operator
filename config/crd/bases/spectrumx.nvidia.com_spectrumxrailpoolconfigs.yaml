@@ -48,6 +48,10 @@ spec:
             description: SpectrumXRailPoolConfigSpec defines the desired state of
               SpectrumXRailPoolConfig.
             properties:
+              dmsPlanParamsRef:
+                description: DMSPlanParamsRef selects same-namespace DMS plan parameters;
+                  enabled with the library integration.
+                type: string
               draEnabled:
                 default: true
                 type: boolean
@@ -136,9 +140,13 @@ spec:
                   Defaults to true when not set.
                 type: boolean
             required:
+            - dmsPlanParamsRef
             - numVfs
             - railTopology
             type: object
+            x-kubernetes-validations:
+            - message: dmsPlanParamsRef requires DMS library integration
+              rule: size(self.dmsPlanParamsRef) == 0
           status:
             description: SpectrumXRailPoolConfigStatus defines the observed state
               of SpectrumXRailPoolConfig.
