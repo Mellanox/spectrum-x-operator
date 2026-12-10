@@ -25,6 +25,7 @@ import (
 	spectrumxv1alpha2 "github.com/Mellanox/spectrum-x-operator/api/v1alpha2"
 	"github.com/Mellanox/spectrum-x-operator/internal/controller"
 	"github.com/Mellanox/spectrum-x-operator/internal/vfstatefollower"
+	"github.com/Mellanox/spectrum-x-operator/pkg/config"
 	"github.com/Mellanox/spectrum-x-operator/pkg/exec"
 	"github.com/Mellanox/spectrum-x-operator/pkg/filewatcher"
 	netlinklib "github.com/Mellanox/spectrum-x-operator/pkg/lib/netlink"
@@ -32,15 +33,12 @@ import (
 	env "github.com/caarlos0/env/v11"
 	sriovv1 "github.com/k8snetworkplumbingwg/sriov-network-operator/api/v1"
 	sriovhost "github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/host"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -109,6 +107,12 @@ func main() {
 		TLSOpts: tlsOpts,
 	})
 
+	operatorCfg := config.FromEnv()
+	ownPod := types.NamespacedName{
+		Namespace: operatorCfg.PodNamespace,
+		Name:      operatorCfg.PodName,
+	}
+
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme: scheme,
 		Metrics: metricsserver.Options{
@@ -116,15 +120,7 @@ func main() {
 			SecureServing: secureMetrics,
 			TLSOpts:       tlsOpts,
 		},
-		Cache: cache.Options{
-			// To reduce cache memory consumption, only pods on the same node as the controller will be added to the cache:
-			// 1) List calls using the controller Manager client will only return Pods with `spec.nodeName` set to nodeName
-			// 2) Get calls for pods not in the cache will never find the pod.
-			// The controller only needs its own Pod, to resolve the owning DaemonSet.
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Pod{}: {Field: fields.SelectorFromSet(map[string]string{"spec.nodeName": Options.NodeName})},
-			},
-		},
+		Cache:                  controller.FlowControllerCacheOptions(Options.NodeName, ownPod),
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 	})
