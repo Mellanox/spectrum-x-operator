@@ -410,31 +410,26 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) configureXPlane(ctx context
 		return fmt.Errorf("failed to install ovs safe-start hook: %w", err)
 	}
 
-	nodeList := &v1.NodeList{}
-	if err := r.List(ctx, nodeList, client.MatchingLabels(spec.NodeSelector)); err != nil {
-		return fmt.Errorf("failed to list nodes: %w", err)
-	}
-	log.V(1).Info("listed nodes for xplane configuration", "count", len(nodeList.Items))
-
-	var localNodeState *sriovv1.SriovNetworkNodeState
-
-	for _, node := range nodeList.Items {
-		nodeState := &sriovv1.SriovNetworkNodeState{}
-		nsn := types.NamespacedName{Name: node.Name, Namespace: namespace}
-		if err := r.Get(ctx, nsn, nodeState); err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			return fmt.Errorf("failed to get SriovNetworkNodeState for node %s: %w", node.Name, err)
+	node := &v1.Node{}
+	if err := r.Get(ctx, types.NamespacedName{Name: r.nodeName}, node); err != nil {
+		if apierrors.IsNotFound(err) {
+			log.V(1).Info("local node is not part of this pool, skipping xplane configuration", "nodeName", r.nodeName)
+			return nil
 		}
-		if node.Name == r.nodeName {
-			localNodeState = nodeState
-		}
+		return fmt.Errorf("failed to get local node %s: %w", r.nodeName, err)
 	}
-
-	if localNodeState == nil {
+	if !labels.Set(spec.NodeSelector).AsSelector().Matches(labels.Set(node.Labels)) {
 		log.V(1).Info("local node is not part of this pool, skipping xplane configuration", "nodeName", r.nodeName)
 		return nil
+	}
+
+	localNodeState := &sriovv1.SriovNetworkNodeState{}
+	nsn := types.NamespacedName{Name: r.nodeName, Namespace: namespace}
+	if err := r.Get(ctx, nsn, localNodeState); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get SriovNetworkNodeState for node %s: %w", r.nodeName, err)
 	}
 
 	if !pfsInSwitchdevMode(localNodeState, rt.NicSelector.PfNames) {
@@ -1146,7 +1141,10 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) SetupWithManager(
 	cidrPool.SetKind("CIDRPool")
 
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha2.SpectrumXRailPoolConfig{}). // TODO: only reconcile objects that are related to this node
+		For(
+			&v1alpha2.SpectrumXRailPoolConfig{},
+			builder.WithPredicates(railPoolConfigChanged()),
+		).
 		Watches(
 			&appsv1.DaemonSet{},
 			handler.EnqueueRequestsFromMapFunc(r.flowcontrollerToRailConfigs),
@@ -1171,6 +1169,26 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) SetupWithManager(
 		).
 		WatchesRawSource(source.Channel(ovsWatcher, railListerHandler)).
 		Named("spectrumxrailpoolconfig-host-flows").Complete(reconcile.AsReconciler[*v1alpha2.SpectrumXRailPoolConfig](r.Client, r))
+}
+
+// railPoolConfigChanged skips status-only updates so per-node status patches do not re-trigger
+// Reconcile across every other node, while still reconciling finalizer and deletion transitions.
+func railPoolConfigChanged() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+				return true
+			}
+			if controllerutil.ContainsFinalizer(e.ObjectOld, finalizerName) !=
+				controllerutil.ContainsFinalizer(e.ObjectNew, finalizerName) {
+				return true
+			}
+			return e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero()
+		},
+	}
 }
 
 type nodeRailLister struct {
