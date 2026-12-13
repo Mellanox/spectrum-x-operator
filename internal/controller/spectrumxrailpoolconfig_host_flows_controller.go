@@ -17,12 +17,16 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	dmsv1 "github.com/Mellanox/dms-lib/api/v1alpha1"
 	"github.com/Mellanox/dms-lib/pkg/device"
@@ -77,7 +81,6 @@ const SpectrumXRailPoolConfigControllerName = "SpectrumXRailPoolConfigController
 const (
 	sriovNodePolicyType     = "SriovNetworkNodePolicy"
 	sriovNetworkPoolConfig  = "SriovNetworkPoolConfig"
-	sriovOVSNetworkType     = "OVSNetwork"
 	ovsDataPathType         = "netdev"
 	ovsNetworkInterfaceType = "doca"
 	devlinkApplyOnPF        = "PF"
@@ -154,12 +157,14 @@ func NewSpectrumXRailPoolConfigHostFlowsReconciler(
 // +kubebuilder:rbac:groups=sriovnetwork.openshift.io,resources=sriovnetworknodepolicies,verbs=create;patch;get;list;watch;update;delete
 // +kubebuilder:rbac:groups=sriovnetwork.openshift.io,resources=sriovnetworkpoolconfigs,verbs=create;patch;get;list;watch;update;delete
 // +kubebuilder:rbac:groups=sriovnetwork.openshift.io,resources=ovsnetworks,verbs=create;patch;get;list;watch;update;delete
+// +kubebuilder:rbac:groups=sriovnetwork.openshift.io,resources=sriovnetworks,verbs=create;patch;get;delete
 // +kubebuilder:rbac:groups=sriovnetwork.openshift.io,resources=sriovnetworknodestates,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=get;create;patch;update
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups=apps,resources=daemonsets,resourceNames=xplane-ds,verbs=delete
 // +kubebuilder:rbac:groups=nv-ipam.nvidia.com,resources=cidrpools,verbs=get;list;watch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
@@ -174,6 +179,9 @@ func NewSpectrumXRailPoolConfigHostFlowsReconciler(
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) Reconcile(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig) (ctrl.Result, error) {
 	log.FromContext(ctx).V(1).Info("Reconcile called", "name", rpc.Name, "namespace", rpc.Namespace)
 	err := r.doReconcile(ctx, rpc)
+	if errors.Is(err, errNetworkTerminating) {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
 	return ctrl.Result{}, err
 }
 
@@ -209,7 +217,12 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) doReconcile(ctx context.Con
 	}
 
 	var host *hostPlan
-	if rpc.Spec.DMSPlanParamsRef != "" {
+	if rpc.Spec.UntrustedHost {
+		// The host plan supplies only OVS and XPlane settings. Neither applies in legacy mode.
+		if err := r.removeXPlane(ctx, rpc); err != nil {
+			return r.failReconcile(ctx, rpc, log, err, "failed to remove XPlane", localNodeSelected)
+		}
+	} else if rpc.Spec.DMSPlanParamsRef != "" {
 		if !localNodeSelected {
 			if err := r.releaseXPlaneRails(rpc); err != nil {
 				return err
@@ -225,6 +238,9 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) doReconcile(ctx context.Con
 		return r.failReconcile(ctx, rpc, log, err, "", localNodeSelected)
 	}
 	if err := r.reconcileRailTopologies(ctx, rpc, host); err != nil {
+		if errors.Is(err, errNetworkTerminating) {
+			return err
+		}
 		return r.failReconcile(ctx, rpc, log, err, "", localNodeSelected)
 	}
 
@@ -305,8 +321,25 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) applyPoolConfig(ctx context
 	poolConfig.SetGroupVersionKind(sriovv1.GroupVersion.WithKind(sriovNetworkPoolConfig))
 	poolConfig.Labels = map[string]string{labelOwnerName: rpc.Name}
 	log.V(1).Info("patching SriovNetworkPoolConfig", "name", poolConfig.Name)
-	if err := r.Patch(ctx, poolConfig, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil { //nolint:staticcheck // typed Apply() requires ApplyConfigurations, not available for these CRD types
-		return fmt.Errorf("error while patching %s %s: %w", poolConfig.GetObjectKind().GroupVersionKind().String(), client.ObjectKeyFromObject(poolConfig), err)
+	return r.applySriovConfig(ctx, poolConfig, rpc.Spec.UntrustedHost)
+}
+
+// The SR-IOV types encode empty value structs even with omitempty. On a
+// mode switch, apply must omit these fields to remove their previous values.
+// An empty OVS object can also default hw-offload back to true.
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) applySriovConfig(ctx context.Context, desired client.Object, untrusted bool) error {
+	if untrusted {
+		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(desired)
+		if err != nil {
+			return err
+		}
+		for _, field := range []string{"ovsHardwareOffloadConfig", "devlinkParams", "bridge"} {
+			uns.RemoveNestedField(obj, "spec", field)
+		}
+		desired = &uns.Unstructured{Object: obj}
+	}
+	if err := r.Patch(ctx, desired, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil { //nolint:staticcheck // No typed apply configurations for these CRDs.
+		return fmt.Errorf("error while patching %s %s: %w", desired.GetObjectKind().GroupVersionKind().String(), client.ObjectKeyFromObject(desired), err)
 	}
 	return nil
 }
@@ -336,19 +369,19 @@ func statusMessage(msg string, err error) string {
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) handleDeletion(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig, log logr.Logger) (bool, error) {
 	if !rpc.DeletionTimestamp.IsZero() {
 		log.V(1).Info("object is being deleted, cleaning up rail topology resources", "name", rpc.Name)
-		planned := rpc.Spec.DMSPlanParamsRef != ""
-		if planned {
+		useOwnedRails := rpc.Spec.DMSPlanParamsRef != "" || rpc.Spec.UntrustedHost
+		if useOwnedRails {
 			if err := r.releaseXPlaneRails(rpc); err != nil {
 				return true, err
 			}
 		}
 		for _, rt := range rpc.Spec.RailTopology {
 			var err error
-			if !planned && len(rt.NicSelector.PfNames) > 1 {
+			if !useOwnedRails && len(rt.NicSelector.PfNames) > 1 {
 				err = r.cleanupXPlaneBridges(ctx, &rt)
 			}
 			if err == nil {
-				err = r.deleteRailTopologyResources(ctx, rpc.Namespace, rt.Name)
+				err = r.deleteRailTopologyResources(ctx, rpc, rt.Name)
 			}
 			if err != nil {
 				log.Error(err, "failed to delete rail topology resources", "rail topology", rt)
@@ -384,8 +417,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopologies(ctx
 		log.V(1).Info("reconciling rail topology", "railTopology", rt.Name)
 		err := r.reconcileRailTopology(ctx, rpc, rt)
 		if err != nil {
-			log.Error(err, "failed to reconcile rail topology", "rail topology", rt)
-			return err
+			return fmt.Errorf("reconcile rail %s: %w", rt.Name, err)
 		}
 	}
 	if host == nil {
@@ -444,8 +476,8 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 	policy.Labels = ownerLabels
 
 	log.V(1).Info("patching primary SriovNetworkNodePolicy", "name", policy.Name)
-	if err := r.Patch(ctx, policy, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil { //nolint:staticcheck // typed Apply() requires ApplyConfigurations, not available for these CRD types
-		return fmt.Errorf("error while patching %s %s: %w", policy.GetObjectKind().GroupVersionKind().String(), client.ObjectKeyFromObject(policy), err)
+	if err := r.applySriovConfig(ctx, policy, spec.UntrustedHost); err != nil {
+		return err
 	}
 
 	// Secondary policy: remaining PFs with 1 VF each; resource name suffixed with -unused so the
@@ -457,12 +489,10 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 		secondaryPolicy := r.generateSRIOVNetworkNodePolicy(ctx, spec, &rt, rt.Name+unusedPolicySuffix, rt.Name+unusedPolicySuffix, remainingPFs, 1, true, namespace)
 		secondaryPolicy.Labels = ownerLabels
 		log.V(1).Info("patching secondary SriovNetworkNodePolicy", "name", secondaryPolicy.Name)
-		if err := r.Patch(ctx, secondaryPolicy, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil { //nolint:staticcheck // typed Apply() requires ApplyConfigurations, not available for these CRD types
-			return fmt.Errorf("error while patching %s %s: %w", secondaryPolicy.GetObjectKind().GroupVersionKind().String(), client.ObjectKeyFromObject(secondaryPolicy), err)
+		if err := r.applySriovConfig(ctx, secondaryPolicy, spec.UntrustedHost); err != nil {
+			return err
 		}
 	}
-
-	addBridge := len(rt.NicSelector.PfNames) > 1
 
 	addVRF := false
 	if rt.CidrPoolRef != "" {
@@ -477,16 +507,12 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 		}
 	}
 
-	ovsNetwork := r.generateOVSNetwork(ctx, spec, &rt, addBridge, addVRF, namespace)
-	ovsNetwork.SetGroupVersionKind(sriovv1.GroupVersion.WithKind(sriovOVSNetworkType))
-	ovsNetwork.Labels = ownerLabels
-	log.V(1).Info("patching OVSNetwork", "name", ovsNetwork.Name, "addBridge", addBridge)
-	if err := r.Patch(ctx, ovsNetwork, client.Apply, client.ForceOwnership, client.FieldOwner(SpectrumXRailPoolConfigControllerName)); err != nil { //nolint:staticcheck // typed Apply() requires ApplyConfigurations, not available for these CRD types
-		return fmt.Errorf("error while patching %s %s: %w", ovsNetwork.GetObjectKind().GroupVersionKind().String(), client.ObjectKeyFromObject(ovsNetwork), err)
+	if err := r.reconcileRailNetwork(ctx, rpc, &rt, ownerLabels, addVRF); err != nil {
+		return err
 	}
 
 	// Keep the original per-rail deployment flow for pools without a plan.
-	if isMultiplane && rpc.Spec.DMSPlanParamsRef == "" {
+	if isMultiplane && !rpc.Spec.UntrustedHost && rpc.Spec.DMSPlanParamsRef == "" {
 		ready, err := r.configureXPlane(ctx, rpc, &rt)
 		if err != nil {
 			return err
@@ -497,6 +523,87 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 	}
 	log.V(1).Info("reconcileRailTopology completed", "railTopology", rt.Name)
 	return nil
+}
+
+type railNetwork interface {
+	client.Object
+	NetworkNamespace() string
+}
+
+var errNetworkTerminating = errors.New("waiting for rail network deletion")
+
+func ownsRailNetwork(network railNetwork, pool string) bool {
+	labels := network.GetLabels()
+	// OVSNetworks predating split policies only carried the owner label.
+	_, ovs := network.(*sriovv1.OVSNetwork)
+	rail := labels[labelRailTopologyName]
+	return labels[labelOwnerName] == pool && (rail == network.GetName() || (ovs && rail == ""))
+}
+
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailNetwork(
+	ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig, rt *v1alpha2.RailTopology, ownerLabels map[string]string, addVRF bool,
+) error {
+	key := types.NamespacedName{Name: rt.Name, Namespace: rpc.Namespace}
+	var network, previous railNetwork = &sriovv1.OVSNetwork{}, &sriovv1.SriovNetwork{}
+	if rpc.Spec.UntrustedHost {
+		network, previous = previous, network
+	}
+	err := r.reader.Get(ctx, key, network)
+	create := apierrors.IsNotFound(err)
+	if err != nil && !create {
+		return err
+	}
+	var before client.Object
+	if !create {
+		if !ownsRailNetwork(network, rpc.Name) {
+			return fmt.Errorf("%T %s is not owned by pool %s", network, key, rpc.Name)
+		}
+		if !network.GetDeletionTimestamp().IsZero() {
+			return errNetworkTerminating
+		}
+		before = network.DeepCopyObject().(client.Object)
+	}
+
+	// Both kinds manage the same NetworkAttachmentDefinition. Its old finalizer
+	// must finish before the new network can safely publish a replacement.
+	if err := r.reader.Get(ctx, key, previous); err == nil {
+		if ownsRailNetwork(previous, rpc.Name) {
+			if !previous.GetDeletionTimestamp().IsZero() {
+				return errNetworkTerminating
+			}
+			if err := r.deleteObserved(ctx, previous); err != nil {
+				return err
+			}
+			if len(previous.GetFinalizers()) != 0 {
+				return errNetworkTerminating
+			}
+		} else if cmp.Or(previous.NetworkNamespace(), key.Namespace) == cmp.Or(rpc.Spec.NetworkNamespace, key.Namespace) {
+			return fmt.Errorf("%T %s already targets this NetworkAttachmentDefinition", previous, key)
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	// Preserve SR-IOV defaults, finalizers and fields managed by other clients.
+	configureRailNetwork(network, rpc, rt, addVRF)
+	if create {
+		network.SetLabels(ownerLabels)
+		return r.Create(ctx, network)
+	}
+	if _, multi := ownerLabels[labelMultiplane]; !multi {
+		delete(network.GetLabels(), labelMultiplane)
+	}
+	maps.Copy(network.GetLabels(), ownerLabels)
+	if equality.Semantic.DeepEqual(network, before) {
+		return nil
+	}
+	return r.Patch(ctx, network, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+// Only delete the exact object whose ownership we checked.
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) deleteObserved(ctx context.Context, obj client.Object) error {
+	uid, rv := obj.GetUID(), obj.GetResourceVersion()
+	return client.IgnoreNotFound(r.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &rv}))
 }
 
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) configureXPlane(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig, rt *v1alpha2.RailTopology) (bool, error) {
@@ -586,6 +693,21 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) xplanePFsReady(state *sriov
 var noXPlaneNodes = &v1.Affinity{NodeAffinity: &v1.NodeAffinity{
 	RequiredDuringSchedulingIgnoredDuringExecution: &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{}}},
 }}
+
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) removeXPlane(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig) error {
+	ds := &appsv1.DaemonSet{}
+	key := types.NamespacedName{Namespace: rpc.Namespace, Name: xplaneDaemonSetName}
+	if err := r.reader.Get(ctx, key, ds); client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	if metav1.IsControlledBy(ds, rpc) {
+		if err := r.deleteObserved(ctx, ds); err != nil {
+			return err
+		}
+	}
+	// Another worker may already have removed the shared DaemonSet.
+	return r.releaseXPlaneRails(rpc)
+}
 
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) suspendXPlane(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig) error {
 	ds := &appsv1.DaemonSet{}
@@ -822,10 +944,19 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) createXPlaneBridges(ctx con
 // Shared policies may already be gone. Node state tells us whether this
 // daemon ever participated, and the OVS pool UID identifies what it owns.
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) releaseXPlaneRails(rpc *v1alpha2.SpectrumXRailPoolConfig) error {
-	if _, err := state.GetNodeState(rpc.Status.NodeStates, r.nodeName); err == nil {
-		return r.pruneXPlaneRails(rpc.UID, nil)
+	if current, _ := state.GetNodeState(rpc.Status.NodeStates, r.nodeName); current == nil {
+		return nil
 	}
-	return nil
+	if rpc.Spec.UntrustedHost {
+		// Legacy hosts can run without OVS. The ovs-vswitchd watcher
+		// triggers another reconciliation when OVS starts again.
+		if _, err := os.Stat(filepath.Join(r.hostRoot, "/var/run/openvswitch/db.sock")); os.IsNotExist(err) {
+			return r.removeXplaneConfig(rpc.UID)
+		} else if err != nil {
+			return err
+		}
+	}
+	return r.pruneXPlaneRails(rpc.UID, nil)
 }
 
 // The rail bridge records local ownership across daemon restarts. A worker
@@ -927,29 +1058,39 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) cleanupXPlaneBridges(ctx co
 	return nil
 }
 
-func (r *SpectrumXRailPoolConfigHostFlowsReconciler) deleteRailTopologyResources(ctx context.Context, namespace, rtName string) error {
-	log := log.FromContext(ctx)
-	log.V(1).Info("deleteRailTopologyResources started", "namespace", namespace, "railTopology", rtName)
-
-	policy := &sriovv1.SriovNetworkNodePolicy{ObjectMeta: metav1.ObjectMeta{Name: rtName, Namespace: namespace}}
-	log.V(1).Info("deleting primary SriovNetworkNodePolicy", "name", rtName)
-	if err := r.Delete(ctx, policy); client.IgnoreNotFound(err) != nil {
-		return fmt.Errorf("failed to delete SriovNetworkNodePolicy %s/%s: %w", namespace, rtName, err)
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) deleteRailTopologyResources(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig, rtName string) error {
+	key := types.NamespacedName{Name: rtName, Namespace: rpc.Namespace}
+	// Removed topologies are discovered through their policies. Keep them
+	// until network cleanup has succeeded so a failed deletion can be retried.
+	for _, network := range []railNetwork{&sriovv1.OVSNetwork{}, &sriovv1.SriovNetwork{}} {
+		if err := r.reader.Get(ctx, key, network); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if ownsRailNetwork(network, rpc.Name) {
+			if err := r.deleteObserved(ctx, network); err != nil {
+				return err
+			}
+		}
 	}
 
-	secondaryPolicy := &sriovv1.SriovNetworkNodePolicy{ObjectMeta: metav1.ObjectMeta{Name: rtName + unusedPolicySuffix, Namespace: namespace}}
-	log.V(1).Info("deleting secondary SriovNetworkNodePolicy", "name", rtName+unusedPolicySuffix)
-	if err := r.Delete(ctx, secondaryPolicy); client.IgnoreNotFound(err) != nil {
-		return fmt.Errorf("failed to delete secondary SriovNetworkNodePolicy %s/%s: %w", namespace, rtName+unusedPolicySuffix, err)
+	for _, name := range []string{rtName + unusedPolicySuffix, rtName} {
+		policy := &sriovv1.SriovNetworkNodePolicy{}
+		key.Name = name
+		if err := r.reader.Get(ctx, key, policy); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if policy.Labels[labelOwnerName] == rpc.Name && cmp.Or(policy.Labels[labelRailTopologyName], policy.Name) == rtName {
+			if err := r.deleteObserved(ctx, policy); err != nil {
+				return err
+			}
+		}
 	}
-
-	ovsNetwork := &sriovv1.OVSNetwork{ObjectMeta: metav1.ObjectMeta{Name: rtName, Namespace: namespace}}
-	log.V(1).Info("deleting OVSNetwork", "name", rtName)
-	if err := r.Delete(ctx, ovsNetwork); client.IgnoreNotFound(err) != nil {
-		return fmt.Errorf("failed to delete OVSNetwork %s/%s: %w", namespace, rtName, err)
-	}
-
-	log.V(1).Info("deleteRailTopologyResources completed", "namespace", namespace, "railTopology", rtName)
 	return nil
 }
 
@@ -957,9 +1098,9 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) deleteRemovedRailTopologies
 	log := log.FromContext(ctx)
 	log.V(1).Info("deleteRemovedRailTopologies started", "name", rpc.Name)
 
-	currentTopologies := make(map[string]struct{}, len(rpc.Spec.RailTopology))
+	multiplane := make(map[string]bool, len(rpc.Spec.RailTopology))
 	for _, rt := range rpc.Spec.RailTopology {
-		currentTopologies[rt.Name] = struct{}{}
+		multiplane[rt.Name] = len(rt.NicSelector.PfNames) > 1
 	}
 
 	policyList := &sriovv1.SriovNetworkNodePolicyList{}
@@ -980,7 +1121,12 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) deleteRemovedRailTopologies
 			rtName = policy.Name
 		}
 
-		if _, exists := currentTopologies[rtName]; exists {
+		if needsSecondary, exists := multiplane[rtName]; exists {
+			if !needsSecondary && policy.Name == rtName+unusedPolicySuffix {
+				if err := r.deleteObserved(ctx, &policy); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if _, alreadyDeleted := deletedTopologies[rtName]; alreadyDeleted {
@@ -993,7 +1139,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) deleteRemovedRailTopologies
 			(policy.Labels[labelRailTopologyName] == "" && len(policy.Spec.NicSelector.PfNames) > 1)
 			// Plan-backed hosts reconcile local OVS ownership independently of
 			// this shared policy, which any worker can delete.
-		if isMultiplane && rpc.Spec.DMSPlanParamsRef == "" {
+		if isMultiplane && !rpc.Spec.UntrustedHost && rpc.Spec.DMSPlanParamsRef == "" {
 			local, err := r.localNodeMatchesSelector(ctx, policy.Spec.NodeSelector)
 			if err != nil {
 				return err
@@ -1004,7 +1150,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) deleteRemovedRailTopologies
 				}
 			}
 		}
-		if err := r.deleteRailTopologyResources(ctx, rpc.Namespace, rtName); err != nil {
+		if err := r.deleteRailTopologyResources(ctx, rpc, rtName); err != nil {
 			return err
 		}
 	}
@@ -1035,6 +1181,9 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) processNodeStatus(ctx conte
 	log.V(1).Info("local node sync status", "node", r.nodeName, "syncStatus", nodeState.Status.SyncStatus)
 	switch v1alpha2.State(nodeState.Status.SyncStatus) {
 	case v1alpha2.SyncStatusSucceeded:
+		if !railPFsReady(nodeState, &rpc.Spec) {
+			return r.patchSyncStatus(ctx, rpc, v1alpha2.SyncStatusInProgress)
+		}
 		if len(nodeState.Spec.Interfaces) == 0 {
 			log.V(1).Info("SriovNetworkNodeState succeeded but has no configured interfaces, staying InProgress", "node", r.nodeName)
 			return r.patchSyncStatus(ctx, rpc, v1alpha2.SyncStatusInProgress)
@@ -1045,6 +1194,30 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) processNodeStatus(ctx conte
 	default:
 		return r.patchSyncStatus(ctx, rpc, v1alpha2.SyncStatusInProgress)
 	}
+}
+
+// SR-IOV can still report success for the previous mode while picking up
+// the new policies. Check the PFs requested by this pool only.
+func railPFsReady(node *sriovv1.SriovNetworkNodeState, spec *v1alpha2.SpectrumXRailPoolConfigSpec) bool {
+	modes := make(map[string]string, len(node.Status.Interfaces))
+	for i := range node.Status.Interfaces {
+		iface := &node.Status.Interfaces[i]
+		modes[iface.Name] = sriovv1.GetEswitchModeFromStatus(iface)
+	}
+	for _, rail := range spec.RailTopology {
+		for _, pf := range rail.NicSelector.PfNames {
+			mode, reported := modes[pf]
+			if spec.UntrustedHost {
+				if mode != sriovv1.ESwithModeLegacy {
+					return false
+				}
+			} else if reported && mode != sriovv1.ESwithModeSwitchDev {
+				// Older trusted pools can lack per-PF status.
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) patchSyncStatus(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig, newState v1alpha2.State) error {
@@ -1181,9 +1354,6 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) generateSRIOVNetworkPoolCon
 		MatchLabels: rpc.Spec.NodeSelector,
 	}
 
-	ovsConfig := maps.Clone(base)
-	maps.Copy(ovsConfig, rpc.Spec.OvsConfig)
-
 	nodePool := &sriovv1.SriovNetworkPoolConfig{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      rpc.Name,
@@ -1193,11 +1363,13 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) generateSRIOVNetworkPoolCon
 			NodeSelector:   nodeSelector,
 			RdmaMode:       "exclusive",
 			MaxUnavailable: rpc.Spec.MaxUnavailable,
-			OvsHardwareOffloadConfig: sriovv1.OvsHardwareOffloadConfig{
-				Name:      "",
-				OvsConfig: ovsConfig,
-			},
 		},
+	}
+	// OVS hardware offload is not used in legacy (untrusted host) mode.
+	if !rpc.Spec.UntrustedHost {
+		ovsConfig := maps.Clone(base)
+		maps.Copy(ovsConfig, rpc.Spec.OvsConfig)
+		nodePool.Spec.OvsHardwareOffloadConfig.OvsConfig = ovsConfig
 	}
 
 	log.FromContext(ctx).V(1).Info("generated SriovNetworkPoolConfig", "object", nodePool)
@@ -1219,15 +1391,6 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) generateSRIOVNetworkNodePol
 		PfNames: pfNames,
 	}
 
-	// Spectrum-X requires hardware-managed flow steering (hmfs) on both SW PLB and HW multiplane.
-	// HW multiplane additionally requires multiport e-switch.
-	flowSteeringParam := sriovv1.DevlinkParam{
-		Name: "flow_steering_mode", Value: "hmfs", Cmode: devlinkCmodeRuntime, ApplyOn: devlinkApplyOnPF,
-	}
-	eswMultiportParam := sriovv1.DevlinkParam{
-		Name: "esw_multiport", Value: configValueTrue, Cmode: devlinkCmodeRuntime, ApplyOn: devlinkApplyOnPF,
-	}
-
 	nodePolicy := &sriovv1.SriovNetworkNodePolicy{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      policyName,
@@ -1240,9 +1403,24 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) generateSRIOVNetworkNodePol
 			NicSelector:  *nicSelector,
 			NodeSelector: spec.NodeSelector,
 			IsRdma:       numVfs > 0,
-			EswitchMode:  "switchdev",
 		},
 	}
+	nodePolicy.SetGroupVersionKind(sriovv1.GroupVersion.WithKind(sriovNodePolicyType))
+	if spec.UntrustedHost {
+		nodePolicy.Spec.EswitchMode = sriovv1.ESwithModeLegacy
+		return nodePolicy
+	}
+
+	nodePolicy.Spec.EswitchMode = sriovv1.ESwithModeSwitchDev
+	// Spectrum-X requires hardware-managed flow steering (hmfs) on both SW PLB and HW multiplane.
+	// HW multiplane additionally requires multiport e-switch.
+	flowSteeringParam := sriovv1.DevlinkParam{
+		Name: "flow_steering_mode", Value: "hmfs", Cmode: devlinkCmodeRuntime, ApplyOn: devlinkApplyOnPF,
+	}
+	eswMultiportParam := sriovv1.DevlinkParam{
+		Name: "esw_multiport", Value: configValueTrue, Cmode: devlinkCmodeRuntime, ApplyOn: devlinkApplyOnPF,
+	}
+
 	if hardwarePLB {
 		nodePolicy.Spec.DevlinkParams = sriovv1.DevlinkParams{
 			Params: []sriovv1.DevlinkParam{eswMultiportParam, flowSteeringParam},
@@ -1270,8 +1448,6 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) generateSRIOVNetworkNodePol
 		}
 	}
 
-	nodePolicy.ManagedFields = nil
-	nodePolicy.SetGroupVersionKind(sriovv1.GroupVersion.WithKind(sriovNodePolicyType))
 	log.FromContext(ctx).V(1).Info("generated SriovNetworkNodePolicy", "object", nodePolicy)
 	return nodePolicy
 }
@@ -1318,41 +1494,51 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) isCidrPoolIPv6(ctx context.
 	return ip.To4() == nil, nil
 }
 
-func (r *SpectrumXRailPoolConfigHostFlowsReconciler) generateOVSNetwork(ctx context.Context, spec *v1alpha2.SpectrumXRailPoolConfigSpec, rt *v1alpha2.RailTopology, addBridge bool, addVRF bool, namespace string) *sriovv1.OVSNetwork {
-	var ipam string
+// railIPAM returns the IPAM configuration of the rail topology.
+func railIPAM(rt *v1alpha2.RailTopology) string {
 	switch {
 	case rt.IPAM != "":
-		ipam = rt.IPAM
+		return rt.IPAM
 	case rt.CidrPoolRef != "":
-		ipam = fmt.Sprintf(`{"type": "nv-ipam","poolName": %q, "poolType": "cidrpool"}`, rt.CidrPoolRef)
+		return fmt.Sprintf(`{"type": "nv-ipam","poolName": %q, "poolType": "cidrpool"}`, rt.CidrPoolRef)
 	}
+	return ""
+}
 
+// railMetaPlugins returns the meta plugins configuration of the rail topology network.
+func railMetaPlugins(rt *v1alpha2.RailTopology, addVRF bool) string {
 	rdmDeviceName := fmt.Sprintf("rdma_%s", rt.Name)
-
 	metaPlugins := fmt.Sprintf(`{"type": "rdma", "rdmaQoS": {"tos": %d,"tc": %d}, "args": {"cni": {"rdmaDeviceName": "%s"}}}`, rdmaQoSToS, rdmaQoSTC, rdmDeviceName)
 	if addVRF {
 		metaPlugins += fmt.Sprintf(`, {"type": "vrf", "vrfname": %q}`, rt.Name)
 	}
+	return metaPlugins
+}
 
-	ovsNetwork := &sriovv1.OVSNetwork{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      rt.Name,
-			Namespace: namespace,
-		},
-		Spec: sriovv1.OVSNetworkSpec{
-			ResourceName:      rt.Name,
-			InterfaceType:     ovsNetworkInterfaceType,
-			NetworkNamespace:  spec.NetworkNamespace,
-			MTU:               uint(rt.MTU),
-			IPAM:              ipam,
-			MetaPluginsConfig: metaPlugins,
-		},
+func configureRailNetwork(network railNetwork, rpc *v1alpha2.SpectrumXRailPoolConfig, rt *v1alpha2.RailTopology, addVRF bool) {
+	network.SetName(rt.Name)
+	network.SetNamespace(rpc.Namespace)
+	ipam := railIPAM(rt)
+	metaPlugins := railMetaPlugins(rt, addVRF)
+	switch n := network.(type) {
+	case *sriovv1.SriovNetwork:
+		n.Spec.ResourceName = rt.Name
+		n.Spec.NetworkNamespace = rpc.Spec.NetworkNamespace
+		n.Spec.IPAM = ipam
+		n.Spec.MetaPluginsConfig = metaPlugins
+	case *sriovv1.OVSNetwork:
+		n.Spec.ResourceName = rt.Name
+		n.Spec.NetworkNamespace = rpc.Spec.NetworkNamespace
+		n.Spec.IPAM = ipam
+		n.Spec.MetaPluginsConfig = metaPlugins
+		n.Spec.InterfaceType = ovsNetworkInterfaceType
+		n.Spec.MTU = uint(rt.MTU)
+		if len(rt.NicSelector.PfNames) > 1 {
+			n.Spec.Bridge = fmt.Sprintf(railBridgeTemplate, rt.Name)
+		} else {
+			n.Spec.Bridge = ""
+		}
 	}
-	if addBridge {
-		ovsNetwork.Spec.Bridge = fmt.Sprintf(railBridgeTemplate, rt.Name)
-	}
-	log.FromContext(ctx).V(1).Info("generated OVSNetwork", "object", ovsNetwork)
-	return ovsNetwork
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -1493,7 +1679,7 @@ func NewNodeRailLister(client client.Client, nodeName string) *nodeRailLister {
 	return &nodeRailLister{client: client, nodeName: nodeName}
 }
 
-func (r *nodeRailLister) ListRailPoolConfigsForNode(ctx context.Context, _ client.Object) []reconcile.Request {
+func (r *nodeRailLister) ListRailPoolConfigsForNode(ctx context.Context, obj client.Object) []reconcile.Request {
 	logger := log.FromContext(ctx)
 
 	node := &v1.Node{}
@@ -1510,6 +1696,14 @@ func (r *nodeRailLister) ListRailPoolConfigsForNode(ctx context.Context, _ clien
 	requests := make([]reconcile.Request, 0)
 
 	for _, rpc := range list.Items {
+		// The OVS PID watcher sends an empty event. A worker that left the
+		// pool with OVS offline may still have tagged bridges to release.
+		if obj == nil && rpc.Spec.UntrustedHost {
+			if _, err := state.GetNodeState(rpc.Status.NodeStates, r.nodeName); err == nil {
+				requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&rpc)})
+				continue
+			}
+		}
 		for _, rt := range rpc.Spec.RailTopology {
 			// Get the SriovNetworkNodePolicy
 			nsn := types.NamespacedName{Namespace: rpc.Namespace, Name: rt.Name}

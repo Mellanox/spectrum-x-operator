@@ -84,6 +84,14 @@ type SpectrumXRailPoolConfigSpec struct {
 	// ovs_other_config. Otherwise the operator uses its built-in defaults.
 	// +optional
 	OvsConfig map[string]string `json:"ovsConfig,omitempty"`
+	// UntrustedHost indicates that the host is not trusted to run OVS-DOCA
+	// offloads. When true, the operator configures SriovNetworkNodePolicies in
+	// legacy eswitch mode, creates SriovNetworks instead of OVSNetworks, and
+	// does not configure xplane bridges. RDMA exclusive mode is set on the
+	// SriovNetworkPoolConfig in both cases.
+	// +kubebuilder:default:=false
+	// +optional
+	UntrustedHost bool `json:"untrustedHost,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	// Number of VFs for each PF
 	NumVfs int `json:"numVfs"`

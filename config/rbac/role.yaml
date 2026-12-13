@@ -34,6 +34,14 @@ rules:
   - update
   - watch
 - apiGroups:
+  - apps
+  resourceNames:
+  - xplane-ds
+  resources:
+  - daemonsets
+  verbs:
+  - delete
+- apiGroups:
   - coordination.k8s.io
   resources:
   - leases
@@ -115,3 +123,12 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - sriovnetwork.openshift.io
+  resources:
+  - sriovnetworks
+  verbs:
+  - create
+  - delete
+  - get
+  - patch

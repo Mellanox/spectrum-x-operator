@@ -12,10 +12,12 @@ import (
 	dmsv1 "github.com/Mellanox/dms-lib/api/v1alpha1"
 	"github.com/Mellanox/dms-lib/pkg/device"
 	"github.com/golang/mock/gomock"
+	sriovv1 "github.com/k8snetworkplumbingwg/sriov-network-operator/api/v1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -177,6 +179,162 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Expect(fetch().Spec.Template.Spec.NodeSelector).To(Equal(pool.Spec.NodeSelector))
 		Expect(fetch().Spec.Template.Spec.Affinity).To(BeNil())
 	})
+
+	It("leaves a different pool's XPlane running on untrustedHost creation and deletion", func() {
+		ensureExtraSRIOVCRDsInstalled()
+		Expect(stage(0)).To(Succeed())
+		original := fetch()
+		legacy := &v1alpha2.SpectrumXRailPoolConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "legacy", Namespace: ns.Name, Finalizers: []string{finalizerName}},
+			Spec:       *pool.Spec.DeepCopy(),
+		}
+		legacy.Spec.UntrustedHost = true
+		legacy.Spec.DMSPlanParamsRef = "unused-plan"
+		legacy.Spec.RailTopology[0].Name = "legacy-rail"
+		r.exec = exec.NewMockAPI(gomock.NewController(GinkgoT()))
+		Expect(k8sClient.Create(ctx, legacy)).To(Succeed())
+		Expect(r.doReconcile(ctx, legacy)).To(Succeed())
+		rail := types.NamespacedName{Name: "legacy-rail", Namespace: ns.Name}
+		Expect(k8sClient.Get(ctx, rail, &sriovv1.SriovNetwork{})).To(Succeed())
+		Expect(k8sClient.Delete(ctx, legacy)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(legacy), legacy)).To(Succeed())
+		Expect(r.doReconcile(ctx, legacy)).To(Succeed())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, rail, &sriovv1.SriovNetwork{}))).To(BeTrue())
+		Expect(fetch().ResourceVersion).To(Equal(original.ResourceVersion))
+	})
+
+	DescribeTable("switches a multiplane pool to untrustedHost and back", func(planned bool) {
+		ensureExtraSRIOVCRDsInstalled()
+		saved := *config.FromEnv()
+		*config.FromEnv() = *operatorConfig
+		DeferCleanup(func() { *config.FromEnv() = saved })
+
+		state := &sriovv1.SriovNetworkNodeState{
+			ObjectMeta: metav1.ObjectMeta{Name: r.nodeName, Namespace: ns.Name},
+			Spec:       sriovv1.SriovNetworkNodeStateSpec{Interfaces: sriovv1.Interfaces{{Name: "eth0", NumVfs: 1}, {Name: "eth1", NumVfs: 1}}},
+		}
+		Expect(k8sClient.Create(ctx, state)).To(Succeed())
+		state.Status.SyncStatus = string(v1alpha2.SyncStatusSucceeded)
+		state.Status.Interfaces = []sriovv1.InterfaceExt{
+			{Name: "eth0", PciAddress: "0000:03:00.0", EswitchMode: sriovv1.ESwithModeSwitchDev},
+			{Name: "eth1", PciAddress: "0000:03:00.1", EswitchMode: sriovv1.ESwithModeSwitchDev},
+		}
+		Expect(k8sClient.Status().Update(ctx, state)).To(Succeed())
+		r.nicMode = func(string) string { return sriovv1.ESwithModeSwitchDev }
+		ovs := exec.NewMockAPI(gomock.NewController(GinkgoT()))
+		r.exec = ovs
+		ovs.EXPECT().Execute(gomock.Any()).Return("", nil).AnyTimes()
+		if !planned {
+			pool.Spec.DMSPlanParamsRef = ""
+		}
+		pool.Finalizers = []string{finalizerName}
+		Expect(k8sClient.Update(ctx, pool)).To(Succeed())
+		key := client.ObjectKeyFromObject(pool)
+		rail := types.NamespacedName{Name: "rail0", Namespace: ns.Name}
+		reconcile := func() ctrl.Result {
+			Expect(k8sClient.Get(ctx, key, pool)).To(Succeed())
+			result, err := r.Reconcile(ctx, pool)
+			Expect(err).NotTo(HaveOccurred())
+			return result
+		}
+		Expect(reconcile()).To(BeZero())
+		ds := fetch()
+		network := &sriovv1.OVSNetwork{}
+		Expect(k8sClient.Get(ctx, rail, network)).To(Succeed())
+		network.Finalizers = []string{sriovv1.NETATTDEFFINALIZERNAME}
+		Expect(k8sClient.Update(ctx, network)).To(Succeed())
+
+		By("removing the workload and local bridges while the old network finalizes")
+		socket := filepath.Join(r.hostRoot, "/var/run/openvswitch/db.sock")
+		Expect(os.MkdirAll(filepath.Dir(socket), 0o750)).To(Succeed())
+		Expect(os.WriteFile(socket, nil, 0o600)).To(Succeed())
+		cleanup := exec.NewMockAPI(gomock.NewController(GinkgoT()))
+		r.exec = cleanup
+		query := "ovs-vsctl --bare --columns=name find Bridge external_ids:spectrum-x-pool=" + string(pool.UID)
+		cleanup.EXPECT().Execute(query).Return("br-rail-rail0", nil)
+		cleanup.EXPECT().Execute("ovs-vsctl --bare --columns=name find Interface external_ids:spectrum-x-pool="+string(pool.UID)+" external_ids:xplane-group-id=rail0").Return("eth0\neth1", nil)
+		cleanup.EXPECT().Execute(gomock.Any()).DoAndReturn(func(command string) (string, error) {
+			Expect(command).To(ContainSubstring("del-port br-xplane eth0"))
+			Expect(command).To(ContainSubstring("del-br br-rail-rail0"))
+			return "", nil
+		})
+		Expect(k8sClient.Get(ctx, key, pool)).To(Succeed())
+		pool.Spec.UntrustedHost = true
+		Expect(k8sClient.Update(ctx, pool)).To(Succeed())
+		Expect(reconcile().RequeueAfter).To(BeNumerically(">", 0))
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ds), &appsv1.DaemonSet{}))).To(BeTrue())
+		if planned {
+			Expect(filepath.Join(roots[0], configPath(ds))).NotTo(BeAnExistingFile())
+		}
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, rail, &sriovv1.SriovNetwork{}))).To(BeTrue())
+		Expect(k8sClient.Get(ctx, rail, network)).To(Succeed())
+		Expect(network.DeletionTimestamp).NotTo(BeNil())
+		network.Finalizers = nil
+		Expect(k8sClient.Update(ctx, network)).To(Succeed())
+
+		By("applying legacy policies and clearing previous OVS settings")
+		Expect(os.Remove(socket)).To(Succeed())
+		Expect(reconcile()).To(BeZero())
+		Expect(k8sClient.Get(ctx, rail, &sriovv1.SriovNetwork{})).To(Succeed())
+		for _, name := range []string{"rail0", "rail0-unused"} {
+			policy := &sriovv1.SriovNetworkNodePolicy{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: name}, policy)).To(Succeed())
+			Expect(policy.Spec.EswitchMode).To(Equal(sriovv1.ESwithModeLegacy))
+			Expect(policy.Spec.DevlinkParams.Params).To(BeEmpty())
+		}
+		pc := &sriovv1.SriovNetworkPoolConfig{}
+		Expect(k8sClient.Get(ctx, key, pc)).To(Succeed())
+		Expect(pc.Spec.OvsHardwareOffloadConfig.OvsConfig).To(BeEmpty())
+		Expect(pc.Spec.RdmaMode).To(Equal("exclusive"))
+
+		Expect(pool.Status.NodeStates).To(ConsistOf(HaveField("State", v1alpha2.SyncStatusInProgress)))
+		for i := range state.Status.Interfaces {
+			state.Status.Interfaces[i].EswitchMode = sriovv1.ESwithModeLegacy
+		}
+		Expect(k8sClient.Status().Update(ctx, state)).To(Succeed())
+		Expect(reconcile()).To(BeZero())
+		Expect(pool.Status.NodeStates).To(ConsistOf(HaveField("State", v1alpha2.SyncStatusSucceeded)))
+
+		By("retrying cleanup on OVS restart after the worker leaves the pool")
+		node := &corev1.Node{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&nodes[0]), node)).To(Succeed())
+		delete(node.Labels, "xplane-test")
+		Expect(k8sClient.Update(ctx, node)).To(Succeed())
+		lister := NewNodeRailLister(k8sClient, r.nodeName)
+		Expect(lister.ListRailPoolConfigsForNode(ctx, node)).NotTo(ContainElement(ctrl.Request{NamespacedName: key}))
+		Expect(lister.ListRailPoolConfigsForNode(ctx, nil)).To(ContainElement(ctrl.Request{NamespacedName: key}))
+		Expect(os.WriteFile(socket, nil, 0o600)).To(Succeed())
+		cleanup.EXPECT().Execute(query).Return("", nil)
+		Expect(reconcile()).To(BeZero())
+		node.Labels = nodes[0].Labels
+		Expect(k8sClient.Update(ctx, node)).To(Succeed())
+
+		By("restoring XPlane when trusted mode is re-enabled")
+		r.exec = ovs
+		Expect(k8sClient.Get(ctx, key, pool)).To(Succeed())
+		pool.Spec.UntrustedHost = false
+		Expect(k8sClient.Update(ctx, pool)).To(Succeed())
+		if !planned {
+			Expect(reconcile()).To(BeZero())
+			Expect(pool.Status.NodeStates).To(ConsistOf(HaveField("State", v1alpha2.SyncStatusInProgress)))
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ds), &appsv1.DaemonSet{}))).To(BeTrue())
+		}
+		for i := range state.Status.Interfaces {
+			state.Status.Interfaces[i].EswitchMode = sriovv1.ESwithModeSwitchDev
+		}
+		Expect(k8sClient.Status().Update(ctx, state)).To(Succeed())
+		Expect(reconcile()).To(BeZero())
+		Expect(fetch().UID).NotTo(Equal(ds.UID))
+		Expect(k8sClient.Get(ctx, rail, &sriovv1.OVSNetwork{})).To(Succeed())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, rail, &sriovv1.SriovNetwork{}))).To(BeTrue())
+
+		Expect(k8sClient.Get(ctx, key, pool)).To(Succeed())
+		pool.Finalizers = nil
+		Expect(k8sClient.Update(ctx, pool)).To(Succeed())
+	},
+		Entry("with a DMS plan", true),
+		Entry("without a DMS plan", false),
+	)
 
 	It("suspends XPlane after the last multiplane rail is removed and restores it when the rail returns", func() {
 		ensureExtraSRIOVCRDsInstalled()

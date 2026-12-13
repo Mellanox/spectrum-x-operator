@@ -17,10 +17,10 @@
 package controller
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 
+	sriovv1 "github.com/k8snetworkplumbingwg/sriov-network-operator/api/v1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,16 +35,19 @@ import (
 	"github.com/Mellanox/spectrum-x-operator/api/v1alpha2"
 )
 
-var _ = Describe("generateOVSNetwork", func() {
+var _ = Describe("configureRailNetwork for OVS", func() {
 	const namespace = "test-ns"
 
-	ctx := context.Background()
-	r := &SpectrumXRailPoolConfigHostFlowsReconciler{}
+	generate := func(rt *v1alpha2.RailTopology, addVRF bool) *sriovv1.OVSNetwork {
+		n := &sriovv1.OVSNetwork{}
+		configureRailNetwork(n, &v1alpha2.SpectrumXRailPoolConfig{ObjectMeta: metav1.ObjectMeta{Namespace: namespace}}, rt, addVRF)
+		return n
+	}
 
 	DescribeTable("MetaPluginsConfig rdma plugin",
 		func(rtName string, addVRF bool) {
 			rt := &v1alpha2.RailTopology{Name: rtName, MTU: 9000}
-			ovs := r.generateOVSNetwork(ctx, &v1alpha2.SpectrumXRailPoolConfigSpec{}, rt, false, addVRF, namespace)
+			ovs := generate(rt, addVRF)
 			Expect(ovs.Spec.MetaPluginsConfig).To(ContainSubstring(`"type": "rdma"`))
 			Expect(ovs.Spec.MetaPluginsConfig).To(ContainSubstring(fmt.Sprintf(`"rdmaDeviceName": "rdma_%s"`, rtName)))
 		},
@@ -55,7 +58,7 @@ var _ = Describe("generateOVSNetwork", func() {
 	DescribeTable("VRF meta-plugin",
 		func(addVRF bool, expectVRF bool) {
 			rt := &v1alpha2.RailTopology{Name: "rail-1", MTU: 9000}
-			ovs := r.generateOVSNetwork(ctx, &v1alpha2.SpectrumXRailPoolConfigSpec{}, rt, false, addVRF, namespace)
+			ovs := generate(rt, addVRF)
 			if expectVRF {
 				Expect(ovs.Spec.MetaPluginsConfig).To(ContainSubstring(`"type": "vrf"`))
 				Expect(ovs.Spec.MetaPluginsConfig).To(ContainSubstring(`"vrfname": "rail-1"`))
@@ -69,14 +72,17 @@ var _ = Describe("generateOVSNetwork", func() {
 
 	It("VRF vrfname matches the rail topology name", func() {
 		rt := &v1alpha2.RailTopology{Name: "my-custom-rail", MTU: 9000}
-		ovs := r.generateOVSNetwork(ctx, &v1alpha2.SpectrumXRailPoolConfigSpec{}, rt, false, true, namespace)
+		ovs := generate(rt, true)
 		Expect(ovs.Spec.MetaPluginsConfig).To(ContainSubstring(`"vrfname": "my-custom-rail"`))
 	})
 
 	DescribeTable("bridge field",
 		func(addBridge bool, expectedBridge string) {
 			rt := &v1alpha2.RailTopology{Name: "rail-1", MTU: 9000}
-			ovs := r.generateOVSNetwork(ctx, &v1alpha2.SpectrumXRailPoolConfigSpec{}, rt, addBridge, false, namespace)
+			if addBridge {
+				rt.NicSelector.PfNames = []string{"eth0", "eth1"}
+			}
+			ovs := generate(rt, false)
 			Expect(ovs.Spec.Bridge).To(Equal(expectedBridge))
 		},
 		Entry("bridge set when addBridge=true", true, "br-rail-rail-1"),
@@ -86,7 +92,7 @@ var _ = Describe("generateOVSNetwork", func() {
 	DescribeTable("IPAM configuration",
 		func(cidrPoolRef, ipam, expectedIPAM string) {
 			rt := &v1alpha2.RailTopology{Name: "rail-1", MTU: 9000, CidrPoolRef: cidrPoolRef, IPAM: ipam}
-			ovs := r.generateOVSNetwork(ctx, &v1alpha2.SpectrumXRailPoolConfigSpec{}, rt, false, false, namespace)
+			ovs := generate(rt, false)
 			Expect(ovs.Spec.IPAM).To(Equal(expectedIPAM))
 		},
 		Entry("empty when neither set", "", "", ""),
@@ -97,7 +103,7 @@ var _ = Describe("generateOVSNetwork", func() {
 
 	It("sets object metadata correctly", func() {
 		rt := &v1alpha2.RailTopology{Name: "rail-1", MTU: 9000}
-		ovs := r.generateOVSNetwork(ctx, &v1alpha2.SpectrumXRailPoolConfigSpec{}, rt, false, false, namespace)
+		ovs := generate(rt, false)
 		Expect(ovs.Name).To(Equal("rail-1"))
 		Expect(ovs.Namespace).To(Equal(namespace))
 		Expect(ovs.Spec.ResourceName).To(Equal("rail-1"))
@@ -105,7 +111,7 @@ var _ = Describe("generateOVSNetwork", func() {
 
 	It("sets MTU and interface type", func() {
 		rt := &v1alpha2.RailTopology{Name: "rail-1", MTU: 9000}
-		ovs := r.generateOVSNetwork(ctx, &v1alpha2.SpectrumXRailPoolConfigSpec{}, rt, false, false, namespace)
+		ovs := generate(rt, false)
 		Expect(ovs.Spec.MTU).To(Equal(uint(9000)))
 		Expect(ovs.Spec.InterfaceType).To(Equal(ovsNetworkInterfaceType))
 	})
@@ -116,7 +122,7 @@ var _ = Describe("generateOVSNetwork", func() {
 	DescribeTable("MetaPluginsConfig produces valid JSON array elements",
 		func(addVRF bool) {
 			rt := &v1alpha2.RailTopology{Name: "rail-1", MTU: 9000}
-			ovs := r.generateOVSNetwork(ctx, &v1alpha2.SpectrumXRailPoolConfigSpec{}, rt, false, addVRF, namespace)
+			ovs := generate(rt, addVRF)
 			Expect(json.Valid([]byte("["+ovs.Spec.MetaPluginsConfig+"]"))).To(BeTrue(),
 				"MetaPluginsConfig must be valid JSON array elements; got: %s", ovs.Spec.MetaPluginsConfig)
 		},

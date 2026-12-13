@@ -325,7 +325,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) xplanePlanInputToPools(ctx 
 	requests := []reconcile.Request{}
 	for _, pool := range pools.Items {
 		ref := pool.Spec.DMSPlanParamsRef
-		if ref == "" {
+		if ref == "" || pool.Spec.UntrustedHost {
 			continue
 		}
 		if node, isNode := object.(*corev1.Node); isNode {
