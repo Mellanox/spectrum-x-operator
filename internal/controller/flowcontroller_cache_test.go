@@ -72,6 +72,7 @@ func ensureExtraSRIOVCRDsInstalled() {
 				filepath.Join(crdDir, "sriovnetwork.openshift.io_sriovnetworknodestates.yaml"),
 				filepath.Join(crdDir, "sriovnetwork.openshift.io_sriovnetworkpoolconfigs.yaml"),
 				filepath.Join(crdDir, "sriovnetwork.openshift.io_ovsnetworks.yaml"),
+				filepath.Join(crdDir, "sriovnetwork.openshift.io_sriovnetworks.yaml"),
 			},
 			ErrorIfPathMissing: true,
 		})
@@ -423,6 +424,89 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 				_ = directClient.Delete(context.Background(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}})
 			})
 		}
+	})
+
+	DescribeTable("protects independently managed networks during untrustedHost changes and cleanup", func(untrusted bool) {
+		rail := v1alpha2.RailTopology{Name: "rail0", MTU: 9000, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf0"}}}
+		rpc := &v1alpha2.SpectrumXRailPoolConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: testNS},
+			Spec: v1alpha2.SpectrumXRailPoolConfigSpec{
+				NodeSelector: map[string]string{"spectrumx-pool": poolLabelValue}, NumVfs: 2,
+				UntrustedHost: untrusted, NetworkNamespace: "workloads", RailTopology: []v1alpha2.RailTopology{rail},
+			},
+		}
+		r := NewSpectrumXRailPoolConfigHostFlowsReconciler(directClient, scheme.Scheme, spxexec.NewMockAPI(gomock.NewController(GinkgoT())), nil, localNodeName)
+		r.hostRoot = GinkgoT().TempDir()
+		foreignPool := rpc.DeepCopy()
+		foreignPool.Spec.NetworkNamespace = "other-workloads"
+		var foreign, owned railNetwork
+		if untrusted {
+			foreign = &sriovv1.OVSNetwork{}
+			foreign.SetLabels(map[string]string{labelOwnerName: rpc.Name, labelRailTopologyName: "another-rail"})
+			owned = &sriovv1.SriovNetwork{}
+		} else {
+			foreign = &sriovv1.SriovNetwork{}
+			owned = &sriovv1.OVSNetwork{}
+		}
+		configureRailNetwork(foreign, foreignPool, &rail, false)
+		Expect(directClient.Create(ctx, foreign)).To(Succeed())
+		key := client.ObjectKeyFromObject(foreign)
+		version := foreign.GetResourceVersion()
+		rpc.Spec.NetworkNamespace = foreignPool.Spec.NetworkNamespace
+		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(MatchError(ContainSubstring("already targets")))
+		Expect(apierrors.IsNotFound(directClient.Get(ctx, key, owned))).To(BeTrue())
+		rpc.Spec.NetworkNamespace = "workloads"
+		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		Expect(directClient.Get(ctx, key, owned)).To(Succeed())
+		Expect(owned.GetLabels()).To(HaveKeyWithValue(labelOwnerName, rpc.Name))
+		rpc.Spec.UntrustedHost = !untrusted
+		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(MatchError(ContainSubstring("not owned")))
+		Expect(directClient.Get(ctx, key, owned)).To(Succeed())
+
+		rpc.Spec.RailTopology = nil
+		Expect(r.deleteRemovedRailTopologies(ctx, rpc)).To(Succeed())
+		Expect(apierrors.IsNotFound(directClient.Get(ctx, key, owned))).To(BeTrue())
+		Expect(directClient.Get(ctx, key, foreign)).To(Succeed())
+		Expect(foreign.GetResourceVersion()).To(Equal(version))
+	},
+		Entry("with an unlabeled SriovNetwork", false),
+		Entry("with an OVSNetwork labeled for a different rail", true),
+	)
+
+	It("clears obsolete network fields and removes the secondary policy when switching a narrowed rail to untrustedHost", func() {
+		r := NewSpectrumXRailPoolConfigHostFlowsReconciler(directClient, scheme.Scheme, spxexec.NewMockAPI(gomock.NewController(GinkgoT())), nil, localNodeName)
+		rail := v1alpha2.RailTopology{Name: "rail0", MTU: 9000, IPAM: `{"type":"custom"}`, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf0", "pf1"}}}
+		rpc := &v1alpha2.SpectrumXRailPoolConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: testNS},
+			Spec: v1alpha2.SpectrumXRailPoolConfigSpec{
+				NodeSelector: map[string]string{"spectrumx-pool": poolLabelValue}, NumVfs: 2,
+				NetworkNamespace: "workloads", DMSPlanParamsRef: "plan",
+			},
+		}
+		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		key := types.NamespacedName{Name: rail.Name, Namespace: testNS}
+		ovs := &sriovv1.OVSNetwork{}
+		Expect(directClient.Get(ctx, key, ovs)).To(Succeed())
+		ovs.Spec.Vlan = 17
+		Expect(directClient.Update(ctx, ovs)).To(Succeed())
+		rail.IPAM = ""
+		rpc.Spec.NetworkNamespace = ""
+		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		Expect(directClient.Get(ctx, key, ovs)).To(Succeed())
+		Expect(ovs.Spec.NetworkNamespace).To(BeEmpty())
+		Expect(ovs.Spec.IPAM).To(BeEmpty())
+		Expect(ovs.Spec.Vlan).To(Equal(uint(17)))
+
+		rpc.Spec.UntrustedHost = true
+		rail.NicSelector.PfNames = []string{"pf0"}
+		rpc.Spec.RailTopology = []v1alpha2.RailTopology{rail}
+		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		Expect(r.deleteRemovedRailTopologies(ctx, rpc)).To(Succeed())
+		policy := &sriovv1.SriovNetworkNodePolicy{}
+		Expect(directClient.Get(ctx, key, policy)).To(Succeed())
+		Expect(policy.Spec.EswitchMode).To(Equal(sriovv1.ESwithModeLegacy))
+		key.Name += unusedPolicySuffix
+		Expect(apierrors.IsNotFound(directClient.Get(ctx, key, policy))).To(BeTrue())
 	})
 
 	It("moves owned SR-IOV selectors off the old nodes when a plan-backed pool becomes empty", func() {

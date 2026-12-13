@@ -131,6 +131,15 @@ spec:
                     rule: '!has(self.cidrPoolRef) || !has(self.ipam)'
                 minItems: 1
                 type: array
+              untrustedHost:
+                default: false
+                description: |-
+                  UntrustedHost indicates that the host is not trusted to run OVS-DOCA
+                  offloads. When true, the operator configures SriovNetworkNodePolicies in
+                  legacy eswitch mode, creates SriovNetworks instead of OVSNetworks, and
+                  does not configure xplane bridges. RDMA exclusive mode is set on the
+                  SriovNetworkPoolConfig in both cases.
+                type: boolean
               vfStateFollow:
                 default: true
                 description: |-
