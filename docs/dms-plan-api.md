@@ -15,7 +15,7 @@ strings. The former top-level `planes`, `overlay`, and `spxgs` fields have been
 removed.
 
 `spec.targetMap` optionally supplies the contents of a blueprint `targetMaps`
-entry, including its `schema_version`. If omitted, the planner selects the
+entry, including its `schema_version` and `platform_type`. If omitted, the planner selects the
 single authored map matching the discovered devices, narrowed by
 `spec.platformType` when supplied. The sample uses a synthetic target that
 must be replaced with the intended device mapping before use.

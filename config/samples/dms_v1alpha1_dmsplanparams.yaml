@@ -16,9 +16,13 @@ spec:
   # Replace the synthetic targets with the intended device mapping.
   targetMap:
     schema_version: 1
+    platform_type: gb300
     pre_breakout:
       targets:
-        - bdf: "0000:03:00.0"
+        - id: rail0
+          bdf: "0000:03:00.0"
+          device_id: "0x1023"
+          role: ew
           rail: 0
           plane: 0
           port: 1
