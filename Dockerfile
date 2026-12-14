@@ -17,7 +17,8 @@
 ARG BASE_IMAGE_DOCA_FULL_RT_HOST
 
 # Build the manager binary
-FROM golang:1.27 AS builder
+ARG BASE_IMAGE_GO_BUILDER=golang:1.27
+FROM ${BASE_IMAGE_GO_BUILDER} AS builder
 ARG TARGETOS
 ARG TARGETARCH
 ARG GCFLAGS
@@ -33,6 +34,8 @@ COPY go.sum go.sum
 # and so that source changes don't invalidate our downloaded layer
 RUN --mount=type=cache,target=/go/pkg/mod/ \
     --mount=type=secret,id=netrc,target=/root/.netrc \
+    --mount=type=secret,id=goproxy \
+    if [ -s /run/secrets/goproxy ]; then export GOPROXY="$(cat /run/secrets/goproxy)"; fi && \
     go mod download
 
 # Copy the go source
