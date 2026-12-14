@@ -1,11 +1,10 @@
 name: Fork CI
 
 on:
+  # The GitLab mirror publishes network-operator-* tags with the private DMS library.
   push:
     branches:
       - main
-    tags:
-      - network-operator-*
 
 jobs:
   call-reusable-ci-fork-workflow:
