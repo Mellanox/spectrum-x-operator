@@ -75,6 +75,7 @@ var _ = Describe("DMSPlanParams schema admission", func() {
 	It("preserves an explicit target map and its renderer fields", func() {
 		targetMap := map[string]any{
 			"schema_version": int64(1),
+			"platform_type":  "gb300",
 			"pre_breakout": map[string]any{
 				"targets": []any{map[string]any{"bdf": "0000:03:00.0", "port": int64(1)}},
 				"devices": []any{map[string]any{"renderer": map[string]any{"enabled": false}}},
