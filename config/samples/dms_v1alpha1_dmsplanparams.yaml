@@ -1,0 +1,24 @@
+# Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: dms.nvidia.com/v1alpha1
+kind: DMSPlanParams
+metadata:
+  name: dmsplanparams-sample
+spec:
+  nodeSelector:
+    example.com/fabric: spectrum-x
+  blueprintRef: spectrum-x-blueprint
+  parameters:
+    planes: "2"
+    overlay: "none"
+    SP_XGS: "false"
+  # Optional. Remove targetMap to select a matching map from the blueprint.
+  # Replace the synthetic targets with the intended device mapping.
+  targetMap:
+    schema_version: 1
+    pre_breakout:
+      targets:
+        - bdf: "0000:03:00.0"
+          rail: 0
+          plane: 0
+          port: 1

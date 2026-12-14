@@ -47,3 +47,53 @@ var _ = Describe("DMS plan API admission", func() {
 			To(MatchError(ContainSubstring("dmsPlanParamsRef requires DMS library integration")))
 	})
 })
+
+var _ = Describe("DMSPlanParams schema admission", func() {
+	var plan *unstructured.Unstructured
+
+	BeforeEach(func() {
+		plan = &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "dms.nvidia.com/v1alpha1",
+			"kind":       "DMSPlanParams",
+			"metadata":   map[string]any{"name": "dms-plan-schema-test", "namespace": "default"},
+			"spec": map[string]any{
+				"blueprintRef": "blueprint",
+				"nodeSelector": map[string]any{},
+				"parameters":   map[string]any{"planes": "2", "overlay": "none", "SP_XGS": "false"},
+			},
+		}}
+	})
+
+	It("accepts string parameters without an explicit target map", func() {
+		Expect(k8sClient.Create(ctx, plan, client.DryRunAll)).To(Succeed())
+		parameters, found, err := unstructured.NestedStringMap(plan.Object, "spec", "parameters")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeTrue())
+		Expect(parameters).To(Equal(map[string]string{"planes": "2", "overlay": "none", "SP_XGS": "false"}))
+	})
+
+	It("preserves an explicit target map and its renderer fields", func() {
+		targetMap := map[string]any{
+			"schema_version": int64(1),
+			"pre_breakout": map[string]any{
+				"targets": []any{map[string]any{"bdf": "0000:03:00.0", "port": int64(1)}},
+				"devices": []any{map[string]any{"renderer": map[string]any{"enabled": false}}},
+			},
+		}
+		Expect(unstructured.SetNestedMap(plan.Object, targetMap, "spec", "targetMap")).To(Succeed())
+		Expect(k8sClient.Create(ctx, plan, client.DryRunAll)).To(Succeed())
+		stored, found, err := unstructured.NestedMap(plan.Object, "spec", "targetMap")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeTrue())
+		Expect(stored).To(Equal(targetMap))
+	})
+
+	DescribeTable("rejects non-string planner parameter values", func(key string, value any) {
+		Expect(unstructured.SetNestedField(plan.Object, value, "spec", "parameters", key)).To(Succeed())
+		Expect(k8sClient.Create(ctx, plan, client.DryRunAll)).
+			To(MatchError(ContainSubstring("spec.parameters." + key)))
+	},
+		Entry("numeric planes", "planes", int64(2)),
+		Entry("boolean SP_XGS", "SP_XGS", false),
+	)
+})
