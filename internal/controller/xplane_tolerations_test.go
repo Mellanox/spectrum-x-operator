@@ -77,6 +77,9 @@ var _ = Describe("xplane DaemonSet toleration updates", func() {
 		key := types.NamespacedName{Name: "xplane-ds", Namespace: ns.Name}
 		Expect(k8sClient.Get(ctx, key, stored)).To(Succeed())
 		Expect(stored.Spec.Template.Spec.Tolerations).To(BeEmpty())
+		// The pods need the dedicated identity that the rendered xplane RoleBinding grants
+		// the privileged SCC to, otherwise they run as "default" and are rejected on OpenShift.
+		Expect(stored.Spec.Template.Spec.ServiceAccountName).To(Equal("xplane"))
 
 		seconds := int64(45)
 		parent.Spec.Template.Spec.Tolerations = []v1.Toleration{
