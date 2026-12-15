@@ -73,6 +73,8 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Expect(k8sClient.Create(ctx, params)).To(Succeed())
 		pool = &v1alpha2.SpectrumXRailPoolConfig{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: ns.Name}, Spec: v1alpha2.SpectrumXRailPoolConfigSpec{NumVfs: 1, RailTopology: []v1alpha2.RailTopology{{Name: "rail0", MTU: 9216, NicSelector: v1alpha2.NicSelector{PfNames: []string{"eth0", "eth1"}}}}, DMSPlanParamsRef: params.Name, NodeSelector: map[string]string{"xplane-test": ns.Name}}}
 		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+		// envtest leaves namespaced objects visible to managers in later specs.
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, pool)).To(Succeed()) })
 		roots = []string{GinkgoT().TempDir(), GinkgoT().TempDir()}
 		parent := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: "flowcontroller", Namespace: ns.Name}, Spec: appsv1.DaemonSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "flowcontroller"}}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "flowcontroller"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "flowcontroller", Image: "example.com/controller:test"}}}}}}
 		Expect(k8sClient.Create(ctx, parent)).To(Succeed())
