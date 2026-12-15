@@ -151,8 +151,7 @@ func planBuildOptions(spec dmsv1.DMSPlanSpec) (plan.BuildOptions, error) {
 	if spec.TargetMap == nil {
 		return options, nil
 	}
-	// A zero-valued planner target map selects the blueprint catalog. Reject
-	// an explicit map without a schema version so it cannot fall back to it.
+	// A zero-valued map requests automatic selection. Require a schema version for explicit maps.
 	if spec.TargetMap.SchemaVersion == 0 {
 		return plan.BuildOptions{}, fmt.Errorf("explicit target map requires schema_version")
 	}

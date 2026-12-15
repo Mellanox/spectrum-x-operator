@@ -12,8 +12,8 @@ spec:
     planes: "2"
     overlay: "none"
     SP_XGS: "false"
-  # Optional. Remove targetMap to select a matching map from the blueprint.
-  # Replace the synthetic targets with the intended device mapping.
+  # Replace the example targets or omit targetMap to use a unique blueprint
+  # match. If none matches, rails follow PCI order.
   targetMap:
     schema_version: 1
     platform_type: gb300
