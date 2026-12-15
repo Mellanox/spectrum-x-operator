@@ -36,11 +36,23 @@ environment `host-k8s`. The selected blueprint's declarations determine the type
 and allowed values of `planes`, `overlay`, `SP_XGS`, and any additional parameters.
 Quote parameter values in YAML.
 
-An optional `targetMap` supplies an explicit doSPCX map with its own
-`schema_version`, `platform_type`, and breakout stages. The planner binds it
-against the discovered inventory and checks it against `spec.platformType` when
-that field is set. Omitting `targetMap` allows the library to choose a uniquely
-matching map from the blueprint. A mismatch in an explicit map fails resolution.
+### Target map selection
+
+Host bindings and xplane use the same selection rules on each node.
+
+1. If `spec.targetMap` is set, the planner uses that map. A mismatch with the
+   inventory or `spec.platformType` fails resolution.
+2. Otherwise the planner uses a unique match from the blueprint's `targetMaps`,
+   filtered by `spec.platformType` when set. Multiple matches are an error.
+3. If no map matches, the planner assigns one east-west rail per eligible NIC,
+   starting at rail 0 in ascending PCI address order. It uses function zero
+   for each NIC and derives the planes from the profile and parameters.
+
+Automatic PCI assignment requires complete discovery and a known platform.
+Set `spec.platformType` if the profile allows multiple platforms. The planner
+uses the blueprint's HCA catalog and the profile's `requires.hca_type` to
+select NICs. Supply an explicit map if the cabling requires a different order
+or only a subset of eligible NICs should participate.
 
 The library owns blueprint loading, discovery-issue relevance, inventory stage
 selection, target resolution, and preparation/runtime compilation. The controller

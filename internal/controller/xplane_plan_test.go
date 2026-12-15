@@ -15,10 +15,12 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
@@ -171,6 +173,51 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		written, err := os.ReadFile(filepath.Join(roots[0], configPath(fetch())))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(written)).To(Equal(ovsContent))
+	})
+	It("publishes and renders PCI-ordered rails when no blueprint map matches", func() {
+		// Neither NIC matches the authored 0000:03:00.0. Discovery returns rail 1 first.
+		r.discover = func(context.Context) (device.Inventory, error) {
+			inventory := planTestInventory()
+			first := &inventory.Devices[0]
+			first.ID, first.Ports[0].PCI = "nic-a", "0001:02:00.0"
+			second := planTestInventory().Devices[0]
+			second.ID, second.Ports[0].PCI = "nic-b", "0000:04:00.0"
+			second.Ports[0].Netdev, second.Ports[0].RDMA = "eth1", "mlx5_1"
+			inventory.Devices = append(inventory.Devices, second)
+			return inventory, nil
+		}
+		var doc map[string]any
+		Expect(yaml.Unmarshal([]byte(blueprint.Data[blueprintDataKey]), &doc)).To(Succeed())
+		doc["templates"] = map[string]any{"spcx/ra24/xplane/xplane.toml.j2": `operational_mode = "spx-ra"
+{% for d in devices %}# rail {{ d.rail }} = {{ d.bdf }}
+{% endfor %}`}
+		data, err := yaml.Marshal(doc)
+		Expect(err).NotTo(HaveOccurred())
+		blueprint.Data[blueprintDataKey] = string(data)
+		Expect(k8sClient.Update(ctx, blueprint)).To(Succeed())
+
+		publisher := NewDMSPlanParamsReconciler(k8sClient, k8sClient, r.nodeName)
+		publisher.discover = r.discover
+		_, err = publisher.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(params)})
+		Expect(err).NotTo(HaveOccurred())
+		stored := &dmsv1.DMSPlanParams{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(params), stored)).To(Succeed())
+		Expect(stored.Spec.TargetMap).To(BeNil())
+		entry := stored.Status.TargetMapByHost[r.nodeName]
+		Expect(meta.IsStatusConditionTrue(entry.Conditions, planResolved)).To(BeTrue(), "%v", entry.Conditions)
+		Expect(entry.PreBreakout).NotTo(BeNil())
+		Expect(entry.PreBreakout.Targets).To(HaveLen(2))
+
+		Expect(stage(0)).To(Succeed())
+		written, err := os.ReadFile(filepath.Join(roots[0], configPath(fetch())))
+		Expect(err).NotTo(HaveOccurred())
+		for rail, bdf := range []string{"0000:04:00.0", "0001:02:00.0"} {
+			target := entry.PreBreakout.Targets[rail]
+			Expect(target.Role).To(Equal("ew"))
+			Expect(target.Rail).To(Equal(ptr.To(int32(rail))))
+			Expect(target.BDF).To(Equal(bdf))
+			Expect(string(written)).To(ContainSubstring("# rail %d = %s", rail, bdf))
+		}
 	})
 	It("renders projected xplane TOML using the explicit target map and declared string parameters", func() {
 		var doc map[string]any
