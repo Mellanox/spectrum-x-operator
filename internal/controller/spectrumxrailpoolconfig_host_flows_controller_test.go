@@ -19,6 +19,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/Mellanox/spectrum-x-operator/api/v1alpha2"
@@ -609,13 +610,13 @@ var _ = Describe("createXPlaneBridges ovs-vsctl failures", func() {
 
 	It("returns an error when creating the xplane bridge times out", func() {
 		failWhen("fail-mode=secure", timeoutErr)
-		err := reconciler.createXPlaneBridges(ctx, rt)
+		err := reconciler.createXPlaneBridges(ctx, "pool-uid", rt)
 		Expect(err).To(MatchError(exec.ErrTimeout))
 	})
 
 	It("returns an error when adding an uplink port times out and stops processing", func() {
 		failWhen("xplane-uplink=true", timeoutErr)
-		err := reconciler.createXPlaneBridges(ctx, rt)
+		err := reconciler.createXPlaneBridges(ctx, "pool-uid", rt)
 		Expect(err).To(MatchError(exec.ErrTimeout))
 		Expect(err.Error()).To(ContainSubstring("pf1"))
 
@@ -631,7 +632,7 @@ var _ = Describe("createXPlaneBridges ovs-vsctl failures", func() {
 
 	It("keeps going when adding an uplink port fails with a non-timeout error", func() {
 		failWhen("xplane-uplink=true", genericErr)
-		Expect(reconciler.createXPlaneBridges(ctx, rt)).To(Succeed())
+		Expect(reconciler.createXPlaneBridges(ctx, "pool-uid", rt)).To(Succeed())
 
 		uplinkCmds, patchCmds := 0, 0
 		for _, cmd := range commands {
@@ -648,14 +649,49 @@ var _ = Describe("createXPlaneBridges ovs-vsctl failures", func() {
 
 	It("returns an error when adding patch ports times out", func() {
 		failWhen("type=patch", timeoutErr)
-		err := reconciler.createXPlaneBridges(ctx, rt)
+		err := reconciler.createXPlaneBridges(ctx, "pool-uid", rt)
 		Expect(err).To(MatchError(exec.ErrTimeout))
 		Expect(err.Error()).To(ContainSubstring("patch ports"))
 	})
 
 	It("does not return an error when adding patch ports fails with a non-timeout error", func() {
 		failWhen("type=patch", genericErr)
-		Expect(reconciler.createXPlaneBridges(ctx, rt)).To(Succeed())
+		Expect(reconciler.createXPlaneBridges(ctx, "pool-uid", rt)).To(Succeed())
+	})
+})
+
+var _ = Describe("plan-backed local rail cleanup", func() {
+	It("invalidates the old TOML and retries only the removed group while retaining a live rail", func() {
+		ovs := exec.NewMockAPI(gomock.NewController(GinkgoT()))
+		r := NewSpectrumXRailPoolConfigHostFlowsReconciler(nil, nil, ovs, nil, "worker")
+		r.hostRoot = GinkgoT().TempDir()
+		path := filepath.Join(r.hostRoot, xplaneRuntimeDir, "plans", "pool-uid", "xplane.toml")
+		Expect(writeXplaneConfig(path, []byte("old topology"))).To(Succeed())
+		desired := []v1alpha2.RailTopology{{Name: "keep", NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf0", "pf1"}}}}
+		list := "ovs-vsctl --bare --columns=name find Bridge external_ids:spectrum-x-pool=pool-uid"
+		ovs.EXPECT().Execute(list).Return("br-rail-keep\n\nbr-rail-old", nil).Times(2)
+		ovs.EXPECT().Execute("ovs-vsctl --bare --columns=name find Interface external_ids:spectrum-x-pool=pool-uid external_ids:xplane-group-id=old").Return("pf2", nil).Times(2)
+		attempts := 0
+		ovs.EXPECT().Execute(gomock.Any()).DoAndReturn(func(command string) (string, error) {
+			Expect(path).NotTo(BeAnExistingFile())
+			Expect(command).To(ContainSubstring("wait-until Interface pf2 external_ids:spectrum-x-pool=pool-uid external_ids:xplane-group-id=old"))
+			Expect(command).To(ContainSubstring("del-port br-xplane pf2"))
+			Expect(command).To(ContainSubstring("del-br br-rail-old"))
+			Expect(command).NotTo(ContainSubstring("del-br br-xplane"))
+			Expect(command).NotTo(ContainSubstring("br-rail-keep"))
+			attempts++
+			if attempts == 1 {
+				return "", exec.ErrTimeout
+			}
+			return "", nil
+		}).Times(2)
+		Expect(r.pruneXPlaneRails("pool-uid", desired)).To(MatchError(exec.ErrTimeout))
+		Expect(r.pruneXPlaneRails("pool-uid", desired)).To(Succeed())
+
+		Expect(writeXplaneConfig(path, []byte("updated topology"))).To(Succeed())
+		ovs.EXPECT().Execute(list).Return("br-rail-keep", nil)
+		Expect(r.pruneXPlaneRails("pool-uid", desired)).To(Succeed())
+		Expect(path).To(BeAnExistingFile())
 	})
 })
 
@@ -720,6 +756,7 @@ var _ = Describe("cleanupXPlaneBridges ovs-vsctl failures", func() {
 			rpc = &v1alpha2.SpectrumXRailPoolConfig{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              rpcName,
+					UID:               "pool-uid",
 					Namespace:         nsName,
 					Generation:        1,
 					Finalizers:        []string{finalizerName},
@@ -740,6 +777,17 @@ var _ = Describe("cleanupXPlaneBridges ovs-vsctl failures", func() {
 				WithObjects(node, rpc).
 				Build()
 			reconciler = NewSpectrumXRailPoolConfigHostFlowsReconciler(fakeClient, scheme.Scheme, execMock, nil, localNodeName)
+		})
+
+		It("leaves other pools' bridges alone on plan deletion", func() {
+			rpc.Spec.DMSPlanParamsRef = "plan"
+			rpc.Status.NodeStates = []v1alpha2.NodeState{{Name: localNodeName, State: v1alpha2.SyncStatusSucceeded, ObservedGeneration: 1}}
+			reconciler.hostRoot = GinkgoT().TempDir()
+			ovsList := "ovs-vsctl --bare --columns=name find Bridge external_ids:spectrum-x-pool=" + string(rpc.UID)
+			execMock.EXPECT().Execute(ovsList).Return("", nil)
+			handled, err := reconciler.handleDeletion(ctx, rpc, GinkgoLogr)
+			Expect(handled).To(BeTrue())
+			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("keeps the finalizer and marks the node Failed when bridge cleanup times out", func() {

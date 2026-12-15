@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"strings"
 
 	dmsv1 "github.com/Mellanox/dms-lib/api/v1alpha1"
 	"github.com/Mellanox/dms-lib/pkg/device"
@@ -66,7 +67,8 @@ import (
 const (
 	hostFlowsCookie    uint64 = 0x2
 	xplaneBridge              = "br-xplane"
-	railBridgeTemplate        = "br-rail-%s"
+	railBridgePrefix          = "br-rail-"
+	railBridgeTemplate        = railBridgePrefix + "%s"
 )
 
 const SpectrumXRailPoolConfigControllerName = "SpectrumXRailPoolConfigController"
@@ -207,6 +209,9 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) doReconcile(ctx context.Con
 	var host *hostPlan
 	if rpc.Spec.DMSPlanParamsRef != "" {
 		if !localNodeSelected {
+			if err := r.releaseXPlaneRails(rpc); err != nil {
+				return err
+			}
 			return r.syncEmptyPoolSelectors(ctx, rpc)
 		}
 		host, err = r.poolHostPlan(ctx, rpc)
@@ -256,15 +261,8 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) syncEmptyPoolSelectors(ctx 
 		return err
 	}
 
-	ds := &appsv1.DaemonSet{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: rpc.Namespace, Name: "xplane-ds"}, ds); client.IgnoreNotFound(err) != nil {
+	if err := r.suspendXPlane(ctx, rpc); err != nil {
 		return err
-	}
-	if metav1.IsControlledBy(ds, rpc) && !maps.Equal(ds.Spec.Template.Spec.NodeSelector, rpc.Spec.NodeSelector) {
-		ds.Spec.Template.Spec.NodeSelector = rpc.Spec.NodeSelector
-		if err := r.Update(ctx, ds); err != nil {
-			return err
-		}
 	}
 
 	pool := &sriovv1.SriovNetworkPoolConfig{}
@@ -336,9 +334,15 @@ func statusMessage(msg string, err error) string {
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) handleDeletion(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig, log logr.Logger) (bool, error) {
 	if !rpc.DeletionTimestamp.IsZero() {
 		log.V(1).Info("object is being deleted, cleaning up rail topology resources", "name", rpc.Name)
+		planned := rpc.Spec.DMSPlanParamsRef != ""
+		if planned {
+			if err := r.releaseXPlaneRails(rpc); err != nil {
+				return true, err
+			}
+		}
 		for _, rt := range rpc.Spec.RailTopology {
 			var err error
-			if len(rt.NicSelector.PfNames) > 1 {
+			if !planned && len(rt.NicSelector.PfNames) > 1 {
 				err = r.cleanupXPlaneBridges(ctx, &rt)
 			}
 			if err == nil {
@@ -385,6 +389,9 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopologies(ctx
 	if host == nil {
 		return nil
 	}
+	if err := r.pruneXPlaneRails(rpc.UID, rpc.Spec.RailTopology); err != nil {
+		return err
+	}
 	multiplane, ready := false, true
 	for i := range rpc.Spec.RailTopology {
 		rt := &rpc.Spec.RailTopology[i]
@@ -392,13 +399,16 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopologies(ctx
 			continue
 		}
 		multiplane = true
-		configured, err := r.configureXPlane(ctx, &rpc.Spec, rt, rpc.Namespace)
+		configured, err := r.configureXPlane(ctx, rpc, rt)
 		if err != nil {
 			return err
 		}
 		ready = ready && configured
 	}
-	if multiplane && ready {
+	if !multiplane {
+		return r.suspendXPlane(ctx, rpc)
+	}
+	if ready {
 		return r.deployXplane(ctx, rpc, host, config.FromEnv())
 	}
 	return nil
@@ -475,7 +485,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 
 	// Keep the original per-rail deployment flow for pools without a plan.
 	if isMultiplane && rpc.Spec.DMSPlanParamsRef == "" {
-		ready, err := r.configureXPlane(ctx, spec, &rt, namespace)
+		ready, err := r.configureXPlane(ctx, rpc, &rt)
 		if err != nil {
 			return err
 		}
@@ -487,7 +497,8 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 	return nil
 }
 
-func (r *SpectrumXRailPoolConfigHostFlowsReconciler) configureXPlane(ctx context.Context, spec *v1alpha2.SpectrumXRailPoolConfigSpec, rt *v1alpha2.RailTopology, namespace string) (bool, error) {
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) configureXPlane(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig, rt *v1alpha2.RailTopology) (bool, error) {
+	spec := &rpc.Spec
 	log := log.FromContext(ctx)
 	log.V(1).Info("configureXPlane started", "railTopology", rt.Name, "nodeName", r.nodeName)
 
@@ -511,7 +522,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) configureXPlane(ctx context
 	}
 
 	localNodeState := &sriovv1.SriovNetworkNodeState{}
-	nsn := types.NamespacedName{Name: r.nodeName, Namespace: namespace}
+	nsn := types.NamespacedName{Name: r.nodeName, Namespace: rpc.Namespace}
 	if err := r.Get(ctx, nsn, localNodeState); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil
@@ -530,7 +541,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) configureXPlane(ctx context
 	}
 
 	log.V(1).Info("creating xplane bridges", "railTopology", rt.Name)
-	err = r.createXPlaneBridges(ctx, rt)
+	err = r.createXPlaneBridges(ctx, rpc.UID, rt)
 	if err != nil {
 		return false, fmt.Errorf("failed to create X-Plane bridges: %w", err)
 	}
@@ -566,6 +577,26 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) xplanePFsReady(state *sriov
 		}
 	}
 	return true, nil
+}
+
+// An empty node selector term matches no nodes. Retain the owned DaemonSet
+// without scheduling pods while there are no workers or no multiplane rails.
+var noXPlaneNodes = &v1.Affinity{NodeAffinity: &v1.NodeAffinity{
+	RequiredDuringSchedulingIgnoredDuringExecution: &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{}}},
+}}
+
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) suspendXPlane(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig) error {
+	ds := &appsv1.DaemonSet{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: rpc.Namespace, Name: "xplane-ds"}, ds); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	spec := &ds.Spec.Template.Spec
+	if !metav1.IsControlledBy(ds, rpc) || (maps.Equal(spec.NodeSelector, rpc.Spec.NodeSelector) && equality.Semantic.DeepEqual(spec.Affinity, noXPlaneNodes)) {
+		return nil
+	}
+	spec.NodeSelector = rpc.Spec.NodeSelector
+	spec.Affinity = noXPlaneNodes.DeepCopy()
+	return r.Update(ctx, ds)
 }
 
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) deployXplane(ctx context.Context, poolConfig *v1alpha2.SpectrumXRailPoolConfig,
@@ -673,6 +704,7 @@ func syncDaemonSet(ctx context.Context, client client.Client, scheme *runtime.Sc
 
 		if equality.Semantic.DeepEqual(in.OwnerReferences, ds.OwnerReferences) &&
 			maps.Equal(in.Spec.Template.Spec.NodeSelector, ds.Spec.Template.Spec.NodeSelector) &&
+			!equality.Semantic.DeepEqual(ds.Spec.Template.Spec.Affinity, noXPlaneNodes) &&
 			equality.Semantic.DeepEqual(in.Spec.Template.Spec.Tolerations, ds.Spec.Template.Spec.Tolerations) &&
 			equality.Semantic.DeepDerivative(in.Spec, ds.Spec) {
 			logger.V(1).Info("Daemonset spec did not change, not updating")
@@ -709,7 +741,7 @@ func updateDaemonsetNodeSelector(obj *uns.Unstructured, nodeSelector map[string]
 	return nil
 }
 
-func (r *SpectrumXRailPoolConfigHostFlowsReconciler) createXPlaneBridges(ctx context.Context, rt *v1alpha2.RailTopology) error {
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) createXPlaneBridges(ctx context.Context, poolUID types.UID, rt *v1alpha2.RailTopology) error {
 	log := log.FromContext(ctx)
 	log.Info("createXPlaneBridges(): xplane bridges configuration started")
 
@@ -727,8 +759,9 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) createXPlaneBridges(ctx con
 	log.Info("createXPlaneBridges(): creating rail bridge", "bridge", brName)
 	if _, err := r.exec.Execute(fmt.Sprintf(
 		"ovs-vsctl --may-exist add-br %s -- set bridge %s datapath_type=%s fail-mode=standalone"+
-			" -- br-set-external-id %s bridge-id %s",
-		brName, brName, ovsDataPathType, brName, brName,
+			" -- br-set-external-id %s bridge-id %s"+
+			" -- br-set-external-id %s spectrum-x-pool %s",
+		brName, brName, ovsDataPathType, brName, brName, brName, poolUID,
 	)); err != nil {
 		return fmt.Errorf("failed to create bridge %s: %w", brName, err)
 	}
@@ -747,8 +780,8 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) createXPlaneBridges(ctx con
 				" type=doca"+
 				" external_ids:xplane-plane-id=%d"+
 				" external_ids:xplane-group-id=%s"+
-				" external_ids:xplane-uplink=true",
-			xplaneBridge, pfName, pfName, rt.MTU, planeID, rt.Name,
+				" external_ids:xplane-uplink=true external_ids:spectrum-x-pool=%s",
+			xplaneBridge, pfName, pfName, rt.MTU, planeID, rt.Name, poolUID,
 		)); err != nil {
 			log.Error(err, "failed to add uplink patch port to bridge", "PF name", pfName, "bridge name", xplaneBridge)
 			if errors.Is(err, exec.ErrTimeout) {
@@ -767,13 +800,13 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) createXPlaneBridges(ctx con
 			" options:peer=%s"+
 			" mtu_request=%d"+
 			" external_ids:xplane-group-id=%s"+
-			" external_ids:xplane-downlink=patch"+
+			" external_ids:xplane-downlink=patch external_ids:spectrum-x-pool=%s"+
 			" -- --may-exist add-port %s %s"+
 			" -- set Interface %s"+
 			" type=patch"+
 			" options:peer=%s"+
 			" mtu_request=%d",
-		xplaneBridge, patchXplanePort, patchXplanePort, patchRailPort, rt.MTU, rt.Name, brName, patchRailPort, patchRailPort, patchXplanePort, rt.MTU,
+		xplaneBridge, patchXplanePort, patchXplanePort, patchRailPort, rt.MTU, rt.Name, poolUID, brName, patchRailPort, patchRailPort, patchXplanePort, rt.MTU,
 	)); err != nil {
 		log.Error(err, "failed to add patch port to bridge", "PF name", patchXplanePort, "bridge name", xplaneBridge)
 		if errors.Is(err, exec.ErrTimeout) {
@@ -784,8 +817,89 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) createXPlaneBridges(ctx con
 	return nil
 }
 
-// cleanupXPlaneBridges tears down host OVS bridges created by createXPlaneBridges.
-// deleteXplane controls whether br-xplane itself is deleted (only on the last rail topology).
+// Shared policies may already be gone. Node state tells us whether this
+// daemon ever participated, and the OVS pool UID identifies what it owns.
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) releaseXPlaneRails(rpc *v1alpha2.SpectrumXRailPoolConfig) error {
+	if _, err := state.GetNodeState(rpc.Status.NodeStates, r.nodeName); err == nil {
+		return r.pruneXPlaneRails(rpc.UID, nil)
+	}
+	return nil
+}
+
+// The rail bridge records local ownership across daemon restarts. A worker
+// leaving the pool has no desired rails, even if another worker still uses them.
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) pruneXPlaneRails(uid types.UID, rails []v1alpha2.RailTopology) error {
+	desired := make(map[string]bool)
+	for _, rail := range rails {
+		if len(rail.NicSelector.PfNames) > 1 {
+			desired[rail.Name] = true
+		}
+	}
+	bridges, err := r.exec.Execute(fmt.Sprintf("ovs-vsctl --bare --columns=name find Bridge external_ids:spectrum-x-pool=%s", uid))
+	if err != nil {
+		return fmt.Errorf("list local rail bridges: %w", err)
+	}
+	var stale []string
+	for bridge := range strings.SplitSeq(bridges, "\n") {
+		group, ok := strings.CutPrefix(bridge, railBridgePrefix)
+		if !ok || desired[group] {
+			continue
+		}
+		if !railGroupName.MatchString(group) {
+			return fmt.Errorf("invalid local rail bridge %q", bridge)
+		}
+		stale = append(stale, group)
+	}
+	if len(desired) == 0 || len(stale) != 0 {
+		if err := r.removeXplaneConfig(uid); err != nil {
+			return err
+		}
+	}
+	for _, group := range stale {
+		if err := r.removeXPlaneRail(uid, group, len(desired) == 0); err != nil {
+			return fmt.Errorf("remove local rail %q: %w", group, err)
+		}
+	}
+	return nil
+}
+
+// Remove the rail bridge and its ports on br-xplane together so a failed
+// transaction retains the ownership record for the next reconciliation.
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) removeXPlaneRail(uid types.UID, group string, removeEmptyBridge bool) error {
+	bridge := railBridgePrefix + group
+	ports, err := r.exec.Execute(fmt.Sprintf("ovs-vsctl --bare --columns=name find Interface external_ids:spectrum-x-pool=%s external_ids:xplane-group-id=%s", uid, group))
+	if err != nil {
+		return err
+	}
+	var cmd strings.Builder
+	fmt.Fprintf(&cmd, "ovs-vsctl --timeout=5 -- wait-until Bridge %s external_ids:spectrum-x-pool=%s", bridge, uid)
+	for port := range strings.SplitSeq(ports, "\n") {
+		if port == "" {
+			continue
+		}
+		if strings.HasPrefix(port, "-") || !railGroupName.MatchString(port) {
+			return fmt.Errorf("invalid local XPlane port %q", port)
+		}
+		fmt.Fprintf(&cmd, " -- wait-until Interface %s external_ids:spectrum-x-pool=%s external_ids:xplane-group-id=%s -- --if-exists del-port %s %s", port, uid, group, xplaneBridge, port)
+	}
+	fmt.Fprintf(&cmd, " -- del-br %s", bridge)
+	if removeEmptyBridge {
+		fmt.Fprintf(&cmd, " -- --if-exists get Bridge %s ports -- --if-exists get Port %s _uuid", xplaneBridge, xplaneBridge)
+	}
+	remaining, err := r.exec.Execute(cmd.String())
+	if err != nil || !removeEmptyBridge {
+		return err
+	}
+	// A bridge always has its internal port. Recheck that it is the only
+	// port in the deletion transaction to protect other rails.
+	ids, internal, ok := strings.Cut(remaining, "\n")
+	if ok && ids == "["+internal+"]" {
+		_, err = r.exec.Execute("ovs-vsctl --timeout=5 -- --id=@local get Port br-xplane -- wait-until Bridge br-xplane ports=@local -- del-br br-xplane")
+	}
+	return err
+}
+
+// cleanupXPlaneBridges retains the legacy teardown for pools without a plan.
 // Timeouts are returned so callers retry instead of dropping the resources that reference the
 // bridges; other failures are only logged.
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) cleanupXPlaneBridges(ctx context.Context, rt *v1alpha2.RailTopology) error {
@@ -875,9 +989,9 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) deleteRemovedRailTopologies
 		log.V(1).Info("deleting removed rail topology", "railTopology", rtName)
 		isMultiplane := policy.Labels[labelMultiplane] == labelMultiplaneValue ||
 			(policy.Labels[labelRailTopologyName] == "" && len(policy.Spec.NicSelector.PfNames) > 1)
-		if isMultiplane {
-			// An unselected worker may reconcile shared policies for an empty
-			// pool. Only the old policy's nodes can own its local bridges.
+			// Plan-backed hosts reconcile local OVS ownership independently of
+			// this shared policy, which any worker can delete.
+		if isMultiplane && rpc.Spec.DMSPlanParamsRef == "" {
 			local, err := r.localNodeMatchesSelector(ctx, policy.Spec.NodeSelector)
 			if err != nil {
 				return err
@@ -1263,6 +1377,15 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) SetupWithManager(
 			&v1alpha2.SpectrumXRailPoolConfig{},
 			builder.WithPredicates(railPoolConfigChanged()),
 		).
+		// A peer may suspend XPlane while this worker still sees an active
+		// DaemonSet in its cache. Reconcile once that spec change arrives.
+		Owns(&appsv1.DaemonSet{}, builder.WithPredicates(
+			predicate.GenerationChangedPredicate{},
+			predicate.NewPredicateFuncs(func(obj client.Object) bool {
+				ds, ok := obj.(*appsv1.DaemonSet)
+				return ok && equality.Semantic.DeepEqual(ds.Spec.Template.Spec.Affinity, noXPlaneNodes)
+			}),
+		)).
 		Watches(
 			&appsv1.DaemonSet{},
 			handler.EnqueueRequestsFromMapFunc(r.flowcontrollerToRailConfigs),
