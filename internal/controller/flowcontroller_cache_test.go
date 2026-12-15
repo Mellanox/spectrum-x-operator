@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -379,6 +380,50 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		Expect(restored.Spec.NodeSelector).To(Equal(rpc.Spec.NodeSelector))
 	})
 
+	It("cleans a former worker even when the new worker has already deleted the old policies", func() {
+		const uid = "pool-uid"
+		newWorker := NewSpectrumXRailPoolConfigHostFlowsReconciler(directClient, scheme.Scheme, spxexec.NewMockAPI(gomock.NewController(GinkgoT())), nil, remoteNodeName)
+		remote := &corev1.Node{}
+		Expect(directClient.Get(ctx, types.NamespacedName{Name: remoteNodeName}, remote)).To(Succeed())
+		remote.Labels["moved"] = poolLabelValue
+		Expect(directClient.Update(ctx, remote)).To(Succeed())
+		removed := v1alpha2.RailTopology{Name: "old", MTU: 9000, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf0", "pf1"}}}
+		rpc := &v1alpha2.SpectrumXRailPoolConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: testNS, UID: uid, Finalizers: []string{finalizerName}},
+			Spec: v1alpha2.SpectrumXRailPoolConfigSpec{
+				NodeSelector: map[string]string{"spectrumx-pool": poolLabelValue}, DMSPlanParamsRef: "plan",
+				NumVfs: 2, RailTopology: []v1alpha2.RailTopology{removed},
+			},
+			Status: v1alpha2.SpectrumXRailPoolConfigStatus{NodeStates: []v1alpha2.NodeState{{Name: localNodeName, State: v1alpha2.SyncStatusSucceeded, ObservedGeneration: 1}}},
+		}
+		Expect(newWorker.reconcileRailTopology(ctx, rpc, removed)).To(Succeed())
+		rpc.Spec.NodeSelector = map[string]string{"moved": poolLabelValue}
+		rpc.Spec.RailTopology[0].Name = "new"
+		Expect(newWorker.deleteRemovedRailTopologies(ctx, rpc)).To(Succeed())
+		err := directClient.Get(ctx, types.NamespacedName{Name: "old", Namespace: testNS}, &sriovv1.SriovNetworkNodePolicy{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		// Start a new reconciler on the former worker with only its local OVS state.
+		ovs := spxexec.NewMockAPI(gomock.NewController(GinkgoT()))
+		oldWorker := NewSpectrumXRailPoolConfigHostFlowsReconciler(directClient, scheme.Scheme, ovs, nil, localNodeName)
+		oldWorker.hostRoot = GinkgoT().TempDir()
+		path := filepath.Join(oldWorker.hostRoot, xplaneRuntimeDir, "plans", uid, "xplane.toml")
+		Expect(writeXplaneConfig(path, []byte("old topology"))).To(Succeed())
+		ovs.EXPECT().Execute("ovs-vsctl --bare --columns=name find Bridge external_ids:spectrum-x-pool=pool-uid").Return("br-rail-old", nil)
+		ovs.EXPECT().Execute("ovs-vsctl --bare --columns=name find Interface external_ids:spectrum-x-pool=pool-uid external_ids:xplane-group-id=old").Return("pf0\n\npf1\n\npatch-xplane-to-br-rail-old", nil)
+		ovs.EXPECT().Execute(gomock.Any()).DoAndReturn(func(command string) (string, error) {
+			Expect(command).To(ContainSubstring("del-port br-xplane pf0"))
+			Expect(command).To(ContainSubstring("del-port br-xplane pf1"))
+			Expect(command).To(ContainSubstring("del-port br-xplane patch-xplane-to-br-rail-old"))
+			Expect(command).To(ContainSubstring("del-br br-rail-old"))
+			return "[internal]\ninternal", nil
+		})
+		ovs.EXPECT().Execute("ovs-vsctl --timeout=5 -- --id=@local get Port br-xplane -- wait-until Bridge br-xplane ports=@local -- del-br br-xplane").Return("", nil)
+		Expect(oldWorker.doReconcile(ctx, rpc)).To(Succeed())
+		_, err = os.Stat(path)
+		Expect(os.IsNotExist(err)).To(BeTrue())
+	})
+
 	It("caches only local SriovNetworkNodeState and own Pod while retaining trimmed cluster-wide Node labels", func() {
 		ownPod := types.NamespacedName{Namespace: testNS, Name: "flowcontroller-local"}
 		for _, pod := range []*corev1.Pod{
@@ -546,7 +591,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 			}
 			return sriovv1.ESwithModeLegacy
 		}
-		ready, err := reconciler.configureXPlane(ctx, &rpc.Spec, &rt, testNS)
+		ready, err := reconciler.configureXPlane(ctx, rpc, &rt)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(BeFalse())
 		Expect(ovsCommands).To(BeEmpty())
@@ -557,14 +602,14 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 			g.Expect(mgr.GetClient().Get(ctx, client.ObjectKeyFromObject(localState), state)).To(Succeed())
 			g.Expect(state.Status.SyncStatus).To(Equal("Succeeded"))
 		}, 5*time.Second, 50*time.Millisecond).Should(Succeed())
-		ready, err = reconciler.configureXPlane(ctx, &rpc.Spec, &rt, testNS)
+		ready, err = reconciler.configureXPlane(ctx, rpc, &rt)
 		Expect(err).To(MatchError(ContainSubstring("cannot confirm live switchdev mode for PF pf1")))
 		Expect(ready).To(BeFalse())
 		Expect(ovsCommands).To(BeEmpty())
 
 		// A peer without a cached SriovNetworkNodeState must not block local bridges.
 		reconciler.nicMode = func(string) string { return sriovv1.ESwithModeSwitchDev }
-		ready, err = reconciler.configureXPlane(ctx, &rpc.Spec, &rt, testNS)
+		ready, err = reconciler.configureXPlane(ctx, rpc, &rt)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(BeTrue())
 		Expect(ovsCommands).NotTo(BeEmpty())
@@ -651,6 +696,25 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		Consistently(func() int32 {
 			return localPoolConfigPatches.Load()
 		}, 300*time.Millisecond, 50*time.Millisecond).Should(Equal(baselinePatches))
+
+		// A peer's late suspension must requeue the owning pool, even when
+		// neither the selector nor the local node's labels change again.
+		ds := &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "xplane-ds", Namespace: testNS},
+			Spec: appsv1.DaemonSetSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "xplane"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "xplane"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "xplane", Image: "example.com/xplane:test"}}},
+				},
+			},
+		}
+		Expect(controllerutil.SetControllerReference(latest, ds, scheme.Scheme)).To(Succeed())
+		Expect(directClient.Create(ctx, ds)).To(Succeed())
+		Consistently(localPoolConfigPatches.Load, 300*time.Millisecond).Should(Equal(baselinePatches))
+		ds.Spec.Template.Spec.Affinity = noXPlaneNodes.DeepCopy()
+		Expect(directClient.Update(ctx, ds)).To(Succeed())
+		Eventually(localPoolConfigPatches.Load, 5*time.Second).Should(BeNumerically(">", baselinePatches))
 
 		Expect(directClient.Delete(ctx, latest)).To(Succeed())
 		Eventually(func() bool {

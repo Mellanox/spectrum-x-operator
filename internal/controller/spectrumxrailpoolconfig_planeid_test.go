@@ -82,7 +82,7 @@ var _ = Describe("createXPlaneBridges xplane-plane-id", func() {
 				},
 				SwPlane: swPlane,
 			}
-			Expect(reconciler.createXPlaneBridges(ctx, rt)).To(Succeed())
+			Expect(reconciler.createXPlaneBridges(ctx, "pool-uid", rt)).To(Succeed())
 			Expect(uplinkPlaneIDs()).To(Equal(wantPlaneIDs))
 		},
 		Entry("swPlane 0", 0, []string{"eth_rail1p1", "eth_rail1p2", "eth_rail1p3", "eth_rail1p4"}, []int{0, 1, 2, 3}),

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -26,7 +27,11 @@ import (
 	"github.com/Mellanox/spectrum-x-operator/api/v1alpha2"
 )
 
-const patchPortsParam = "xplane_patch_ports"
+const (
+	patchPortsParam     = "xplane_patch_ports"
+	xplaneRuntimeDir    = "/var/run/openvswitch/spectrum-x"
+	xplanePersistentDir = "/var/lib/spectrum-x"
+)
 
 func xplanePatchNames(railBridge string) (string, string) {
 	return "patch-xplane-to-" + railBridge, "patch-" + railBridge + "-to-xplane"
@@ -38,7 +43,8 @@ var railGroupName = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
 // single OVSDB transaction before giving XPlane ownership of this topology.
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) xplanePatchPorts(rails []v1alpha2.RailTopology) (map[string]any, error) {
 	ports := make(map[string]any)
-	var query, expected strings.Builder
+	var query strings.Builder
+	var groups []string
 	query.WriteString("ovs-vsctl")
 	for _, rail := range rails {
 		if len(rail.NicSelector.PfNames) < 2 {
@@ -51,7 +57,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) xplanePatchPorts(rails []v1
 		name, peer := xplanePatchNames(bridge)
 		fmt.Fprintf(&query, " -- port-to-br %s -- get Interface %s type options:peer external_ids:xplane-group-id", name, name)
 		fmt.Fprintf(&query, " -- port-to-br %s -- get Interface %s type options:peer", peer, peer)
-		fmt.Fprintf(&expected, "%s\npatch\n%s\n%s\n%s\npatch\n%s\n", xplaneBridge, peer, rail.Name, bridge, name)
+		groups = append(groups, rail.Name)
 		ports[rail.Name] = map[string]string{"name": name, "peer": peer}
 	}
 	if len(ports) == 0 {
@@ -61,10 +67,27 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) xplanePatchPorts(rails []v1
 	if err != nil {
 		return nil, fmt.Errorf("read XPlane patch ports: %w", err)
 	}
-	if strings.TrimSpace(state) != strings.TrimSpace(expected.String()) {
-		return nil, fmt.Errorf("XPlane patch ports do not match the rail bridges or peers: %q", state)
+	// port-to-br returns a literal name. get may quote string atoms, e.g.
+	// a numeric group ID, even with --bare.
+	lines := strings.Split(strings.TrimSuffix(state, "\n"), "\n")
+	if len(lines) != 7*len(groups) {
+		return nil, fmt.Errorf("unexpected XPlane patch port response: %q", state)
+	}
+	for _, group := range groups {
+		bridge := fmt.Sprintf(railBridgeTemplate, group)
+		name, peer := xplanePatchNames(bridge)
+		if lines[0] != xplaneBridge || !ovsStringEqual(lines[1], "patch") ||
+			!ovsStringEqual(lines[2], peer) || !ovsStringEqual(lines[3], group) ||
+			lines[4] != bridge || !ovsStringEqual(lines[5], "patch") || !ovsStringEqual(lines[6], name) {
+			return nil, fmt.Errorf("XPlane patch ports do not match the rail bridges or peers for %q: %q", group, lines[:7])
+		}
+		lines = lines[7:]
 	}
 	return ports, nil
+}
+
+func ovsStringEqual(value, want string) bool {
+	return value == want || value == strconv.Quote(want)
 }
 
 // A group name alone cannot prove that the pool and the planner assigned
@@ -228,17 +251,29 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) prepareXplaneConfig(ctx con
 	if err != nil {
 		return "", err
 	}
-	dir := "/var/lib/spectrum-x"
+	dir := xplanePersistentDir
 	if _, bind := host.compiled.Info().Parameters[patchPortsParam]; bind {
 		// XPlane restores the uplinks in this file at startup. Use the existing
 		// OVS runtime mount so kubelet waits for a new file after each boot.
-		dir = "/var/run/openvswitch/spectrum-x"
+		dir = xplaneRuntimeDir
 	}
 	path := filepath.Join(dir, "plans", string(pool.UID), "xplane.toml")
 	if err := writeXplaneConfig(filepath.Join(r.hostRoot, path), content); err != nil {
 		return "", fmt.Errorf("write xplane configuration: %w", err)
 	}
 	return path, nil
+}
+
+// Do not let a fresh pod mount an obsolete topology after this worker
+// releases its rails. Running pods retain their existing mounts.
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) removeXplaneConfig(uid types.UID) error {
+	for _, dir := range []string{xplaneRuntimeDir, xplanePersistentDir} {
+		path := filepath.Join(r.hostRoot, dir, "plans", string(uid), "xplane.toml")
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove obsolete XPlane configuration: %w", err)
+		}
+	}
+	return nil
 }
 
 func writeXplaneConfig(path string, content []byte) error {

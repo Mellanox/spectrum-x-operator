@@ -172,8 +172,29 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Expect(fetch().ResourceVersion).To(Equal(original.ResourceVersion))
 		Expect(r.syncEmptyPoolSelectors(ctx, empty)).To(Succeed())
 		Expect(fetch().Spec.Template.Spec.NodeSelector).To(Equal(empty.Spec.NodeSelector))
+		Expect(fetch().Spec.Template.Spec.Affinity).To(Equal(noXPlaneNodes))
 		Expect(stage(0)).To(Succeed())
 		Expect(fetch().Spec.Template.Spec.NodeSelector).To(Equal(pool.Spec.NodeSelector))
+		Expect(fetch().Spec.Template.Spec.Affinity).To(BeNil())
+	})
+
+	It("suspends XPlane after the last multiplane rail is removed and restores it when the rail returns", func() {
+		ensureExtraSRIOVCRDsInstalled()
+		Expect(stage(0)).To(Succeed())
+		host, err := r.poolHostPlan(ctx, pool)
+		Expect(err).NotTo(HaveOccurred())
+		single := pool.DeepCopy()
+		single.Spec.RailTopology[0].NicSelector.PfNames = []string{"eth0"}
+		ovs := exec.NewMockAPI(gomock.NewController(GinkgoT()))
+		r.exec = ovs
+		ovs.EXPECT().Execute("ovs-vsctl --bare --columns=name find Bridge external_ids:spectrum-x-pool="+string(pool.UID)).Return("", nil)
+		Expect(r.reconcileRailTopologies(ctx, single, host)).To(Succeed())
+		suspended := fetch()
+		Expect(suspended.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms).To(Equal([]corev1.NodeSelectorTerm{{}}))
+		Expect(r.suspendXPlane(ctx, single)).To(Succeed())
+		Expect(fetch().ResourceVersion).To(Equal(suspended.ResourceVersion))
+		Expect(stage(0)).To(Succeed())
+		Expect(fetch().Spec.Template.Spec.Affinity).To(BeNil())
 	})
 
 	It("writes a changed artifact for a new pod mount without changing the workload", func() {
@@ -248,6 +269,31 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Expect(check(group)).To(MatchError(ContainSubstring("verified patch ports")))
 		Expect(check(group + strings.Replace(ports, "rail0-to-xplane", "rail1-to-xplane", 1))).To(MatchError(ContainSubstring("verified patch ports")))
 		Expect(check(group + ports + "\n[interfaces.groups.other]")).To(MatchError(ContainSubstring("unexpected XPlane interface groups")))
+	})
+
+	It("accepts quoted OVS atoms but requires literal bridge names and exact peer values", func() {
+		rail := pool.Spec.RailTopology[0]
+		rail.Name = "1rail"
+		rails := []v1alpha2.RailTopology{rail}
+		ovs := exec.NewMockAPI(gomock.NewController(GinkgoT()))
+		r.exec = ovs
+		const output = "br-xplane\npatch\npatch-br-rail-1rail-to-xplane\n\"1rail\"\nbr-rail-1rail\npatch\npatch-xplane-to-br-rail-1rail"
+		ovs.EXPECT().Execute(gomock.Any()).Return(output, nil)
+		ports, err := r.xplanePatchPorts(rails)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ports).To(HaveKeyWithValue("1rail", map[string]string{
+			"name": "patch-xplane-to-br-rail-1rail", "peer": "patch-br-rail-1rail-to-xplane",
+		}))
+		for _, invalid := range []string{
+			strings.Replace(output, "br-xplane", `"br-xplane"`, 1),
+			strings.Replace(output, `"1rail"`, `"1rail`, 1),
+			strings.Replace(output, "patch-br-rail-1rail-to-xplane", `"wrong-peer"`, 1),
+			output + "\nextra",
+		} {
+			ovs.EXPECT().Execute(gomock.Any()).Return(invalid, nil)
+			_, err := r.xplanePatchPorts(rails)
+			Expect(err).To(HaveOccurred())
+		}
 	})
 
 	It("binds local patch ports only after checking OVS and keeps the plan unchanged", func() {
