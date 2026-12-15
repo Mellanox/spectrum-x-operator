@@ -467,10 +467,11 @@ var _ = Describe("reconcileRailTopology SriovNetworkNodePolicy numVfs", func() {
 	})
 })
 
-var _ = Describe("pfsInSwitchdevMode", func() {
+var _ = Describe("xplanePFsReady", func() {
+	r := &SpectrumXRailPoolConfigHostFlowsReconciler{}
 	It("returns false for nil node state or empty PF list", func() {
-		Expect(pfsInSwitchdevMode(nil, []string{"p0"})).To(BeFalse())
-		Expect(pfsInSwitchdevMode(&sriovv1.SriovNetworkNodeState{}, nil)).To(BeFalse())
+		Expect(r.xplanePFsReady(nil, []string{"p0"}, false)).To(BeFalse())
+		Expect(r.xplanePFsReady(&sriovv1.SriovNetworkNodeState{}, nil, false)).To(BeFalse())
 	})
 
 	It("returns false when a PF is missing or not in switchdev", func() {
@@ -482,8 +483,8 @@ var _ = Describe("pfsInSwitchdevMode", func() {
 				},
 			},
 		}
-		Expect(pfsInSwitchdevMode(nodeState, []string{"p0", "p1"})).To(BeFalse())
-		Expect(pfsInSwitchdevMode(nodeState, []string{"p0", "p2"})).To(BeFalse())
+		Expect(r.xplanePFsReady(nodeState, []string{"p0", "p1"}, false)).To(BeFalse())
+		Expect(r.xplanePFsReady(nodeState, []string{"p0", "p2"}, false)).To(BeFalse())
 	})
 
 	It("returns true when all requested PFs are in switchdev", func() {
@@ -495,7 +496,7 @@ var _ = Describe("pfsInSwitchdevMode", func() {
 				},
 			},
 		}
-		Expect(pfsInSwitchdevMode(nodeState, []string{"p0", "p1"})).To(BeTrue())
+		Expect(r.xplanePFsReady(nodeState, []string{"p0", "p1"}, false)).To(BeTrue())
 	})
 })
 
@@ -517,12 +518,12 @@ var _ = Describe("generateSRIOVNetworkPoolConfig OvsConfig merge", func() {
 	})
 
 	It("applies the built-in defaults when user OvsConfig is empty", func() {
-		nodePool := reconciler.generateSRIOVNetworkPoolConfig(ctx, newRPC(nil))
+		nodePool := reconciler.generateSRIOVNetworkPoolConfig(ctx, newRPC(nil), defaultOvsConfig)
 		Expect(nodePool.Spec.OvsHardwareOffloadConfig.OvsConfig).To(Equal(defaultOvsConfig))
 	})
 
 	It("adds user-supplied keys alongside the defaults", func() {
-		nodePool := reconciler.generateSRIOVNetworkPoolConfig(ctx, newRPC(map[string]string{"custom-key": "custom-value"}))
+		nodePool := reconciler.generateSRIOVNetworkPoolConfig(ctx, newRPC(map[string]string{"custom-key": "custom-value"}), defaultOvsConfig)
 		Expect(nodePool.Spec.OvsHardwareOffloadConfig.OvsConfig).To(HaveKeyWithValue("custom-key", "custom-value"))
 		for k, v := range defaultOvsConfig {
 			Expect(nodePool.Spec.OvsHardwareOffloadConfig.OvsConfig).To(HaveKeyWithValue(k, v))
@@ -530,13 +531,34 @@ var _ = Describe("generateSRIOVNetworkPoolConfig OvsConfig merge", func() {
 	})
 
 	It("lets user-supplied keys override colliding defaults", func() {
-		nodePool := reconciler.generateSRIOVNetworkPoolConfig(ctx, newRPC(map[string]string{"hw-offload": "false"}))
+		nodePool := reconciler.generateSRIOVNetworkPoolConfig(ctx, newRPC(map[string]string{"hw-offload": "false"}), defaultOvsConfig)
 		Expect(nodePool.Spec.OvsHardwareOffloadConfig.OvsConfig).To(HaveKeyWithValue("hw-offload", "false"))
 		Expect(nodePool.Spec.OvsHardwareOffloadConfig.OvsConfig).To(HaveKeyWithValue("doca-init", defaultOvsConfig["doca-init"]))
 	})
 
+	It("uses the plan instead of built-in settings and preserves explicit pool overrides", func() {
+		settings := map[string]any{"pmd-sleep-max": "200", "hw-offload": "true", "hw-offload-ct-size": "0"}
+		base, err := planOvsConfig(map[string]any{"ovs_other_config": settings})
+		Expect(err).NotTo(HaveOccurred())
+		rpc := newRPC(map[string]string{"hw-offload": "false"})
+		nodePool := reconciler.generateSRIOVNetworkPoolConfig(ctx, rpc, base)
+		Expect(nodePool.Spec.OvsHardwareOffloadConfig.OvsConfig).To(Equal(map[string]string{
+			"pmd-sleep-max": "200", "hw-offload": "false", "hw-offload-ct-size": "0",
+		}))
+		Expect(base["hw-offload"]).To(Equal("true"))
+	})
+	It("uses defaults for legacy plans and rejects malformed plan settings", func() {
+		base, err := planOvsConfig(nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(base).To(Equal(defaultOvsConfig))
+		for _, invalid := range []any{nil, "invalid", map[string]any{}, map[string]any{"doca-init": true}} {
+			_, err := planOvsConfig(map[string]any{"ovs_other_config": invalid})
+			Expect(err).To(HaveOccurred())
+		}
+	})
+
 	It("does not mutate defaultOvsConfig", func() {
-		reconciler.generateSRIOVNetworkPoolConfig(ctx, newRPC(map[string]string{"hw-offload": "false", "custom-key": "v"}))
+		reconciler.generateSRIOVNetworkPoolConfig(ctx, newRPC(map[string]string{"hw-offload": "false", "custom-key": "v"}), defaultOvsConfig)
 		Expect(defaultOvsConfig).To(Equal(map[string]string{
 			"doca-init":          configValueTrue,
 			"hw-offload":         configValueTrue,
@@ -587,13 +609,13 @@ var _ = Describe("createXPlaneBridges ovs-vsctl failures", func() {
 
 	It("returns an error when creating the xplane bridge times out", func() {
 		failWhen("fail-mode=secure", timeoutErr)
-		err := reconciler.createXPlaneBridges(ctx, rt, &sriovv1.SriovNetworkNodeState{})
+		err := reconciler.createXPlaneBridges(ctx, rt)
 		Expect(err).To(MatchError(exec.ErrTimeout))
 	})
 
 	It("returns an error when adding an uplink port times out and stops processing", func() {
 		failWhen("xplane-uplink=true", timeoutErr)
-		err := reconciler.createXPlaneBridges(ctx, rt, &sriovv1.SriovNetworkNodeState{})
+		err := reconciler.createXPlaneBridges(ctx, rt)
 		Expect(err).To(MatchError(exec.ErrTimeout))
 		Expect(err.Error()).To(ContainSubstring("pf1"))
 
@@ -609,7 +631,7 @@ var _ = Describe("createXPlaneBridges ovs-vsctl failures", func() {
 
 	It("keeps going when adding an uplink port fails with a non-timeout error", func() {
 		failWhen("xplane-uplink=true", genericErr)
-		Expect(reconciler.createXPlaneBridges(ctx, rt, &sriovv1.SriovNetworkNodeState{})).To(Succeed())
+		Expect(reconciler.createXPlaneBridges(ctx, rt)).To(Succeed())
 
 		uplinkCmds, patchCmds := 0, 0
 		for _, cmd := range commands {
@@ -626,14 +648,14 @@ var _ = Describe("createXPlaneBridges ovs-vsctl failures", func() {
 
 	It("returns an error when adding patch ports times out", func() {
 		failWhen("type=patch", timeoutErr)
-		err := reconciler.createXPlaneBridges(ctx, rt, &sriovv1.SriovNetworkNodeState{})
+		err := reconciler.createXPlaneBridges(ctx, rt)
 		Expect(err).To(MatchError(exec.ErrTimeout))
 		Expect(err.Error()).To(ContainSubstring("patch ports"))
 	})
 
 	It("does not return an error when adding patch ports fails with a non-timeout error", func() {
 		failWhen("type=patch", genericErr)
-		Expect(reconciler.createXPlaneBridges(ctx, rt, &sriovv1.SriovNetworkNodeState{})).To(Succeed())
+		Expect(reconciler.createXPlaneBridges(ctx, rt)).To(Succeed())
 	})
 })
 

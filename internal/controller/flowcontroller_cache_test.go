@@ -336,6 +336,49 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		}
 	})
 
+	It("moves owned SR-IOV selectors off the old nodes when a plan-backed pool becomes empty", func() {
+		r := NewSpectrumXRailPoolConfigHostFlowsReconciler(directClient, scheme.Scheme, nil, nil, localNodeName)
+		rail := v1alpha2.RailTopology{Name: "rail0", MTU: 9000, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf0"}}}
+		rpc := &v1alpha2.SpectrumXRailPoolConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: testNS, Finalizers: []string{finalizerName}},
+			Spec: v1alpha2.SpectrumXRailPoolConfigSpec{
+				NodeSelector: map[string]string{"spectrumx-pool": poolLabelValue}, DMSPlanParamsRef: "plan",
+				NumVfs: 2, RailTopology: []v1alpha2.RailTopology{rail},
+			},
+		}
+		settings := map[string]string{"pmd-sleep-max": "200"}
+		pool := r.generateSRIOVNetworkPoolConfig(ctx, rpc, settings)
+		pool.Labels = map[string]string{labelOwnerName: rpc.Name}
+		Expect(directClient.Create(ctx, pool)).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+
+		// A removed rail belonged to a different host. Delete its shared
+		// resources without running any OVS command on this worker.
+		r.exec = spxexec.NewMockAPI(gomock.NewController(GinkgoT()))
+		previous := rpc.DeepCopy()
+		previous.Spec.NodeSelector = map[string]string{"previous": poolLabelValue}
+		removed := v1alpha2.RailTopology{Name: "removed", MTU: 9000, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf1", "pf2"}}}
+		Expect(r.reconcileRailTopology(ctx, previous, removed)).To(Succeed())
+
+		rpc.Spec.NodeSelector = map[string]string{"other-pool": poolLabelValue}
+		Expect(r.doReconcile(ctx, rpc)).To(Succeed())
+		err := directClient.Get(ctx, types.NamespacedName{Name: removed.Name, Namespace: testNS}, &sriovv1.SriovNetworkNodePolicy{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		Expect(directClient.Get(ctx, client.ObjectKeyFromObject(rpc), pool)).To(Succeed())
+		Expect(pool.Spec.NodeSelector.MatchLabels).To(Equal(rpc.Spec.NodeSelector))
+		Expect(pool.Spec.OvsHardwareOffloadConfig.OvsConfig).To(Equal(settings))
+		policy := &sriovv1.SriovNetworkNodePolicy{}
+		Expect(directClient.Get(ctx, types.NamespacedName{Name: rail.Name, Namespace: testNS}, policy)).To(Succeed())
+		Expect(policy.Spec.NodeSelector).To(Equal(rpc.Spec.NodeSelector))
+
+		// The temporary key must be pruned when normal server-side apply resumes.
+		rpc.Spec.NodeSelector = map[string]string{"spectrumx-pool": poolLabelValue}
+		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		restored := &sriovv1.SriovNetworkNodePolicy{}
+		Expect(directClient.Get(ctx, client.ObjectKeyFromObject(policy), restored)).To(Succeed())
+		Expect(restored.Spec.NodeSelector).To(Equal(rpc.Spec.NodeSelector))
+	})
+
 	It("caches only local SriovNetworkNodeState and own Pod while retaining trimmed cluster-wide Node labels", func() {
 		ownPod := types.NamespacedName{Namespace: testNS, Name: "flowcontroller-local"}
 		for _, pod := range []*corev1.Pod{
@@ -457,9 +500,10 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 			ObjectMeta: metav1.ObjectMeta{Name: localNodeName, Namespace: testNS},
 		}
 		Expect(directClient.Create(ctx, localState)).To(Succeed())
+		localState.Status.SyncStatus = "InProgress"
 		localState.Status.Interfaces = []sriovv1.InterfaceExt{
-			{Name: "pf0", EswitchMode: sriovv1.ESwithModeSwitchDev},
-			{Name: "pf1", EswitchMode: sriovv1.ESwithModeSwitchDev},
+			{Name: "pf0", PciAddress: "0000:01:00.0", EswitchMode: sriovv1.ESwithModeSwitchDev},
+			{Name: "pf1", PciAddress: "0000:01:00.1", EswitchMode: sriovv1.ESwithModeSwitchDev},
 		}
 		Expect(directClient.Status().Update(ctx, localState)).To(Succeed())
 
@@ -471,7 +515,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		Eventually(func(g Gomega) {
 			got := &sriovv1.SriovNetworkNodeState{}
 			g.Expect(mgr.GetClient().Get(ctx, types.NamespacedName{Namespace: testNS, Name: localNodeName}, got)).To(Succeed())
-			g.Expect(pfsInSwitchdevMode(got, []string{"pf0", "pf1"})).To(BeTrue())
+			g.Expect(got.Status.SyncStatus).To(Equal("InProgress"))
 		}, 5*time.Second, 50*time.Millisecond).Should(Succeed())
 
 		reconciler := NewSpectrumXRailPoolConfigHostFlowsReconciler(
@@ -494,8 +538,33 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 			},
 		}
 
-		// A peer without a cached SriovNetworkNodeState must not block local bridges.
+		// On reboot SR-IOV can still report interfaces from the previous boot.
+		rpc.Spec.DMSPlanParamsRef = "plan"
+		reconciler.nicMode = func(pci string) string {
+			if pci == "0000:01:00.0" {
+				return sriovv1.ESwithModeSwitchDev
+			}
+			return sriovv1.ESwithModeLegacy
+		}
 		ready, err := reconciler.configureXPlane(ctx, &rpc.Spec, &rt, testNS)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ready).To(BeFalse())
+		Expect(ovsCommands).To(BeEmpty())
+		localState.Status.SyncStatus = "Succeeded"
+		Expect(directClient.Status().Update(ctx, localState)).To(Succeed())
+		Eventually(func(g Gomega) {
+			state := &sriovv1.SriovNetworkNodeState{}
+			g.Expect(mgr.GetClient().Get(ctx, client.ObjectKeyFromObject(localState), state)).To(Succeed())
+			g.Expect(state.Status.SyncStatus).To(Equal("Succeeded"))
+		}, 5*time.Second, 50*time.Millisecond).Should(Succeed())
+		ready, err = reconciler.configureXPlane(ctx, &rpc.Spec, &rt, testNS)
+		Expect(err).To(MatchError(ContainSubstring("cannot confirm live switchdev mode for PF pf1")))
+		Expect(ready).To(BeFalse())
+		Expect(ovsCommands).To(BeEmpty())
+
+		// A peer without a cached SriovNetworkNodeState must not block local bridges.
+		reconciler.nicMode = func(string) string { return sriovv1.ESwithModeSwitchDev }
+		ready, err = reconciler.configureXPlane(ctx, &rpc.Spec, &rt, testNS)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(BeTrue())
 		Expect(ovsCommands).NotTo(BeEmpty())

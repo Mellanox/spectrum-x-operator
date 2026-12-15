@@ -23,7 +23,6 @@ import (
 
 	"github.com/Mellanox/spectrum-x-operator/api/v1alpha2"
 	"github.com/Mellanox/spectrum-x-operator/pkg/exec"
-	sriovv1 "github.com/k8snetworkplumbingwg/sriov-network-operator/api/v1"
 
 	gomock "github.com/golang/mock/gomock"
 	. "github.com/onsi/ginkgo/v2"
@@ -83,9 +82,7 @@ var _ = Describe("createXPlaneBridges xplane-plane-id", func() {
 				},
 				SwPlane: swPlane,
 			}
-			nodeState := &sriovv1.SriovNetworkNodeState{}
-
-			Expect(reconciler.createXPlaneBridges(ctx, rt, nodeState)).To(Succeed())
+			Expect(reconciler.createXPlaneBridges(ctx, rt)).To(Succeed())
 			Expect(uplinkPlaneIDs()).To(Equal(wantPlaneIDs))
 		},
 		Entry("swPlane 0", 0, []string{"eth_rail1p1", "eth_rail1p2", "eth_rail1p3", "eth_rail1p4"}, []int{0, 1, 2, 3}),

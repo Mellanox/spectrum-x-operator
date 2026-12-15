@@ -7,11 +7,15 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 
+	"github.com/BurntSushi/toml"
 	dmsv1 "github.com/Mellanox/dms-lib/api/v1alpha1"
-	"github.com/Mellanox/dms-lib/pkg/device"
+	"github.com/Mellanox/dms-lib/pkg/plan"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -22,12 +26,109 @@ import (
 	"github.com/Mellanox/spectrum-x-operator/api/v1alpha2"
 )
 
-// compileXplaneContent returns the selected service artifact unchanged. The
-// authored blueprint determines whether xplane reads topology from config or OVSDB.
-func compileXplaneContent(ctx context.Context, spec dmsv1.DMSPlanSpec, data []byte, discover func(context.Context) (device.Inventory, error)) ([]byte, error) {
-	compiled, err := buildHostPlan(ctx, spec, data, discover)
+const patchPortsParam = "xplane_patch_ports"
+
+func xplanePatchNames(railBridge string) (string, string) {
+	return "patch-xplane-to-" + railBridge, "patch-" + railBridge + "-to-xplane"
+}
+
+var railGroupName = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+
+// Use the same OVS group IDs as createXPlaneBridges. Verify both ends in a
+// single OVSDB transaction before giving XPlane ownership of this topology.
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) xplanePatchPorts(rails []v1alpha2.RailTopology) (map[string]any, error) {
+	ports := make(map[string]any)
+	var query, expected strings.Builder
+	query.WriteString("ovs-vsctl")
+	for _, rail := range rails {
+		if len(rail.NicSelector.PfNames) < 2 {
+			continue
+		}
+		if !railGroupName.MatchString(rail.Name) || ports[rail.Name] != nil {
+			return nil, fmt.Errorf("invalid or duplicate XPlane group %q", rail.Name)
+		}
+		bridge := fmt.Sprintf(railBridgeTemplate, rail.Name)
+		name, peer := xplanePatchNames(bridge)
+		fmt.Fprintf(&query, " -- port-to-br %s -- get Interface %s type options:peer external_ids:xplane-group-id", name, name)
+		fmt.Fprintf(&query, " -- port-to-br %s -- get Interface %s type options:peer", peer, peer)
+		fmt.Fprintf(&expected, "%s\npatch\n%s\n%s\n%s\npatch\n%s\n", xplaneBridge, peer, rail.Name, bridge, name)
+		ports[rail.Name] = map[string]string{"name": name, "peer": peer}
+	}
+	if len(ports) == 0 {
+		return nil, fmt.Errorf("no multiplane rails for XPlane")
+	}
+	state, err := r.exec.Execute(query.String())
 	if err != nil {
-		return nil, fmt.Errorf("build xplane plan: %w", err)
+		return nil, fmt.Errorf("read XPlane patch ports: %w", err)
+	}
+	if strings.TrimSpace(state) != strings.TrimSpace(expected.String()) {
+		return nil, fmt.Errorf("XPlane patch ports do not match the rail bridges or peers: %q", state)
+	}
+	return ports, nil
+}
+
+// A group name alone cannot prove that the pool and the planner assigned
+// the same PFs to the rail. Never rewrite a rendered artifact to make it fit.
+func checkXplaneTopology(content []byte, rails []v1alpha2.RailTopology) error {
+	var cfg struct {
+		Interfaces struct {
+			Groups map[string]struct {
+				Planes    map[string]int `toml:"pfs_plane_map"`
+				PatchPort struct {
+					Name string
+					Peer string
+				} `toml:"patch_port"`
+			}
+		}
+	}
+	if err := toml.Unmarshal(content, &cfg); err != nil {
+		return fmt.Errorf("decode XPlane configuration: %w", err)
+	}
+	groups := 0
+	for _, rail := range rails {
+		pfs := rail.NicSelector.PfNames
+		if len(pfs) < 2 {
+			continue
+		}
+		groups++
+		group := cfg.Interfaces.Groups[rail.Name]
+		name, peer := xplanePatchNames(fmt.Sprintf(railBridgeTemplate, rail.Name))
+		if group.PatchPort.Name != name || group.PatchPort.Peer != peer {
+			return fmt.Errorf("XPlane group %q does not match the verified patch ports", rail.Name)
+		}
+		planes := group.Planes
+		if len(planes) != len(pfs) {
+			return fmt.Errorf("XPlane group %q does not match the rail PFs", rail.Name)
+		}
+		for i, pf := range pfs {
+			if plane, found := planes[pf]; !found || plane != len(pfs)*rail.SwPlane+i {
+				return fmt.Errorf("XPlane group %q has an inconsistent plane for %q", rail.Name, pf)
+			}
+		}
+	}
+	if len(cfg.Interfaces.Groups) != groups {
+		return fmt.Errorf("unexpected XPlane interface groups")
+	}
+	return nil
+}
+
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) compileXplaneContent(ctx context.Context, host *hostPlan, rails []v1alpha2.RailTopology) ([]byte, error) {
+	compiled := host.compiled
+	// Older profiles render directly. Only bind endpoints when the selected
+	// profile declares them, reusing this host's discovery snapshot.
+	_, bind := compiled.Info().Parameters[patchPortsParam]
+	if bind {
+		ports, err := r.xplanePatchPorts(rails)
+		if err != nil {
+			return nil, err
+		}
+		options := host.options
+		options.Parameters = maps.Clone(options.Parameters)
+		options.Parameters[patchPortsParam] = ports
+		compiled, err = plan.BuildFromInventory(ctx, host.blueprint, host.inventory, options)
+		if err != nil {
+			return nil, fmt.Errorf("bind XPlane patch ports: %w", err)
+		}
 	}
 	config, err := compiled.GetServiceConfig("spcx-doca-xplane-boot")
 	if err != nil {
@@ -41,23 +142,24 @@ func compileXplaneContent(ctx context.Context, spec dmsv1.DMSPlanSpec, data []by
 	if config.MediaType != "application/toml" || len(bytes.TrimSpace(config.Content)) == 0 {
 		return nil, fmt.Errorf("xplane configuration requires nonempty TOML")
 	}
+	if bind {
+		if err := checkXplaneTopology(config.Content, rails); err != nil {
+			return nil, err
+		}
+	}
 	return config.Content, nil
 }
 
-// prepareXplaneConfig writes this host's selected artifact before reconciling
-// the existing DaemonSet. A running xplane consumes configuration at startup;
-// changing this file does not claim a live reload or request a pod restart.
-func (r *SpectrumXRailPoolConfigHostFlowsReconciler) prepareXplaneConfig(ctx context.Context, pool *v1alpha2.SpectrumXRailPoolConfig) (string, error) {
-	if pool.Spec.DMSPlanParamsRef == "" {
-		return "", nil
-	}
+// Compile once before configuring the pool. XPlane reuses this snapshot after
+// switchdev and the local OVS bridges are ready.
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) poolHostPlan(ctx context.Context, pool *v1alpha2.SpectrumXRailPoolConfig) (*hostPlan, error) {
 	params := &dmsv1.DMSPlanParams{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: pool.Namespace, Name: pool.Spec.DMSPlanParamsRef}, params); err != nil {
-		return "", err
+		return nil, err
 	}
 	nodes := &corev1.NodeList{}
 	if err := r.List(ctx, nodes, client.MatchingLabels(pool.Spec.NodeSelector)); err != nil {
-		return "", err
+		return nil, err
 	}
 	local := false
 	selector := labels.SelectorFromSet(params.Spec.NodeSelector)
@@ -66,22 +168,73 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) prepareXplaneConfig(ctx con
 			continue
 		}
 		if !selector.Matches(labels.Set(node.Labels)) {
-			return "", fmt.Errorf("DMS plan %s does not select pool node %s", params.Name, node.Name)
+			return nil, fmt.Errorf("DMS plan %s does not select pool node %s", params.Name, node.Name)
 		}
 		local = local || node.Name == r.nodeName
 	}
 	if !local {
-		return "", fmt.Errorf("local node %s is not selected by the rail pool", r.nodeName)
+		return nil, fmt.Errorf("local node %s is not selected by the rail pool", r.nodeName)
 	}
 	data, err := readBlueprint(ctx, r.Client, params)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	content, err := compileXplaneContent(ctx, params.Spec, data, r.discover)
+	host, err := buildHostPlan(ctx, params.Spec, data, r.discover)
+	if err != nil {
+		return nil, err
+	}
+	target, err := host.compiled.TargetMap()
+	if err != nil {
+		return nil, err
+	}
+	// A worker-specific default could make daemons alternate the shared
+	// SR-IOV pool configuration, triggering repeated maintenance.
+	if _, found := target.Defaults["ovs_other_config"]; found {
+		return nil, fmt.Errorf("ovs_other_config is pool-wide and cannot be set in target map defaults")
+	}
+
+	// Discovery may take minutes. Verify the inputs against the API server
+	// before applying a host's result to the shared pool.
+	current := &v1alpha2.SpectrumXRailPoolConfig{}
+	if err := r.reader.Get(ctx, client.ObjectKeyFromObject(pool), current); err != nil {
+		return nil, err
+	}
+	if current.UID != pool.UID || current.Generation != pool.Generation || !current.DeletionTimestamp.IsZero() {
+		return nil, fmt.Errorf("rail pool changed during discovery")
+	}
+	latest := &dmsv1.DMSPlanParams{}
+	if err := r.reader.Get(ctx, client.ObjectKeyFromObject(params), latest); err != nil {
+		return nil, err
+	}
+	if latest.UID != params.UID || latest.Generation != params.Generation || !latest.DeletionTimestamp.IsZero() {
+		return nil, planConflict(latest, "plan changed during discovery")
+	}
+	currentData, err := readBlueprint(ctx, r.reader, latest)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(data, currentData) {
+		return nil, planConflict(latest, "blueprint changed during discovery")
+	}
+	return host, nil
+}
+
+// XPlane reads this host-local file at startup.
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) prepareXplaneConfig(ctx context.Context, pool *v1alpha2.SpectrumXRailPoolConfig, host *hostPlan) (string, error) {
+	if host == nil {
+		return "", nil
+	}
+	content, err := r.compileXplaneContent(ctx, host, pool.Spec.RailTopology)
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join("/var/lib/spectrum-x", "plans", string(pool.UID), "xplane.toml")
+	dir := "/var/lib/spectrum-x"
+	if _, bind := host.compiled.Info().Parameters[patchPortsParam]; bind {
+		// XPlane restores the uplinks in this file at startup. Use the existing
+		// OVS runtime mount so kubelet waits for a new file after each boot.
+		dir = "/var/run/openvswitch/spectrum-x"
+	}
+	path := filepath.Join(dir, "plans", string(pool.UID), "xplane.toml")
 	if err := writeXplaneConfig(filepath.Join(r.hostRoot, path), content); err != nil {
 		return "", fmt.Errorf("write xplane configuration: %w", err)
 	}

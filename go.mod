@@ -3,8 +3,9 @@ module github.com/Mellanox/spectrum-x-operator
 go 1.27.0
 
 require (
-	github.com/Mellanox/dms-lib v0.0.0-20261215083551-a19a1704f4ae
-	github.com/Mellanox/dms-lib/api v0.0.0-20261215083551-a19a1704f4ae
+	github.com/BurntSushi/toml v1.6.0
+	github.com/Mellanox/dms-lib v0.0.0-20261215153307-aeed3e3f9736
+	github.com/Mellanox/dms-lib/api v0.0.0-20261215153307-aeed3e3f9736
 	github.com/caarlos0/env/v11 v11.4.2
 	github.com/go-logr/logr v1.4.4
 	github.com/golang/mock v1.6.0
@@ -25,7 +26,6 @@ require (
 
 require (
 	dario.cat/mergo v1.0.1 // indirect
-	github.com/BurntSushi/toml v1.6.0 // indirect
 	github.com/Masterminds/goutils v1.1.1 // indirect
 	github.com/Masterminds/semver/v3 v3.4.0 // indirect
 	github.com/Masterminds/sprig/v3 v3.3.0 // indirect
@@ -134,7 +134,7 @@ require (
 	howett.net/plist v1.0.2-0.20250314012144-ee69052608d9 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect
 	k8s.io/kube-openapi v0.0.0-20260721132016-d427ff9ee9ad // indirect
-	nvidia.com/doca/dms/doSpcx v0.0.0-20261215083551-a19a1704f4ae // indirect
+	nvidia.com/doca/dms/doSpcx v0.0.0-20261215153307-aeed3e3f9736 // indirect
 	sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
@@ -142,8 +142,8 @@ require (
 
 replace github.com/k8snetworkplumbingwg/sriov-network-operator => github.com/Mellanox/sriov-network-operator v0.0.0-20260218142826-52856c47c59d
 
-replace github.com/Mellanox/dms-lib => dms-lib-repository.invalid/dms-blueprints-lib.git/lib v0.0.0-20261215083551-a19a1704f4ae
+replace github.com/Mellanox/dms-lib => dms-lib-repository.invalid/dms-blueprints-lib.git/lib v0.0.0-20261215153307-aeed3e3f9736
 
-replace github.com/Mellanox/dms-lib/api => dms-lib-repository.invalid/dms-blueprints-lib.git/lib/api v0.0.0-20261215083551-a19a1704f4ae
+replace github.com/Mellanox/dms-lib/api => dms-lib-repository.invalid/dms-blueprints-lib.git/lib/api v0.0.0-20261215153307-aeed3e3f9736
 
-replace nvidia.com/doca/dms/doSpcx => dms-lib-repository.invalid/dms-blueprints-lib.git/doSpcx v0.0.0-20261215083551-a19a1704f4ae
+replace nvidia.com/doca/dms/doSpcx => dms-lib-repository.invalid/dms-blueprints-lib.git/doSpcx v0.0.0-20261215153307-aeed3e3f9736

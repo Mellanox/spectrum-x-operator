@@ -11,6 +11,7 @@ import (
 
 	dmsv1 "github.com/Mellanox/dms-lib/api/v1alpha1"
 	"github.com/Mellanox/dms-lib/pkg/device"
+	"github.com/golang/mock/gomock"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/Mellanox/spectrum-x-operator/api/v1alpha2"
 	"github.com/Mellanox/spectrum-x-operator/pkg/config"
+	"github.com/Mellanox/spectrum-x-operator/pkg/exec"
 )
 
 var _ = Describe("plan-sourced xplane configuration", func() {
@@ -80,7 +82,7 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Expect(k8sClient.Create(ctx, parent)).To(Succeed())
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "flowcontroller", Namespace: ns.Name, OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: parent.Name, UID: parent.UID, Controller: ptr.To(true)}}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "flowcontroller", Image: "example.com/controller:test"}}}}
 		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
-		r = &SpectrumXRailPoolConfigHostFlowsReconciler{Client: k8sClient, Scheme: scheme.Scheme, nodeName: nodes[0].Name, hostRoot: roots[0], ownPod: client.ObjectKeyFromObject(pod), discover: func(context.Context) (device.Inventory, error) { return planTestInventory(), nil }}
+		r = &SpectrumXRailPoolConfigHostFlowsReconciler{Client: k8sClient, reader: k8sClient, Scheme: scheme.Scheme, nodeName: nodes[0].Name, hostRoot: roots[0], ownPod: client.ObjectKeyFromObject(pod), discover: func(context.Context) (device.Inventory, error) { return planTestInventory(), nil }}
 		operatorConfig = &config.OperatorConfig{XPlaneRepository: "example.com", XPlaneImage: "xplane", XPlaneVersion: "test"}
 		workingDir, err := os.Getwd()
 		Expect(err).NotTo(HaveOccurred())
@@ -90,7 +92,14 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 	stage := func(index int) error {
 		local := *r
 		local.nodeName, local.hostRoot = nodes[index].Name, roots[index]
-		return local.deployXplane(ctx, k8sClient, pool, scheme.Scheme, ns.Name, operatorConfig)
+		if pool.Spec.DMSPlanParamsRef == "" {
+			return local.deployXplane(ctx, pool, nil, operatorConfig)
+		}
+		host, err := local.poolHostPlan(ctx, pool)
+		if err != nil {
+			return err
+		}
+		return local.deployXplane(ctx, pool, host, operatorConfig)
 	}
 	fetch := func() *appsv1.DaemonSet {
 		ds := &appsv1.DaemonSet{}
@@ -131,7 +140,7 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Expect(stage(0)).To(Succeed())
 		ds := fetch()
 		path := configPath(ds)
-		Expect(path).To(ContainSubstring(string(pool.UID)))
+		Expect(path).To(Equal(filepath.Join("/var/lib/spectrum-x/plans", string(pool.UID), "xplane.toml")))
 		data, err := os.ReadFile(filepath.Join(roots[0], path))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(data)).To(Equal(content))
@@ -151,6 +160,22 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Expect(stage(0)).To(Succeed())
 		Expect(fetch().ResourceVersion).To(Equal(ds.ResourceVersion))
 	})
+	It("moves only the owned XPlane workload off an empty pool and restores its selector", func() {
+		ensureExtraSRIOVCRDsInstalled()
+		Expect(stage(0)).To(Succeed())
+		original := fetch()
+		empty := pool.DeepCopy()
+		empty.Spec.NodeSelector = map[string]string{"empty": ns.Name}
+		other := empty.DeepCopy()
+		other.UID = "unrelated"
+		Expect(r.syncEmptyPoolSelectors(ctx, other)).To(Succeed())
+		Expect(fetch().ResourceVersion).To(Equal(original.ResourceVersion))
+		Expect(r.syncEmptyPoolSelectors(ctx, empty)).To(Succeed())
+		Expect(fetch().Spec.Template.Spec.NodeSelector).To(Equal(empty.Spec.NodeSelector))
+		Expect(stage(0)).To(Succeed())
+		Expect(fetch().Spec.Template.Spec.NodeSelector).To(Equal(pool.Spec.NodeSelector))
+	})
+
 	It("writes a changed artifact for a new pod mount without changing the workload", func() {
 		Expect(stage(0)).To(Succeed())
 		before := fetch()
@@ -176,6 +201,109 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(written)).To(Equal(ovsContent))
 	})
+	It("rejects per-host OVS defaults before applying shared settings", func() {
+		var doc map[string]any
+		Expect(yaml.Unmarshal([]byte(blueprint.Data[blueprintDataKey]), &doc)).To(Succeed())
+		target := doc["targetMaps"].(map[string]any)["test.yaml"].(map[string]any)
+		target["defaults"] = map[string]any{"ovs_other_config": map[string]any{"max-idle": "100"}}
+		feature := doc["features"].(map[string]any)["family"].(map[string]any)["runtime.yaml"].(map[string]any)
+		feature["required_params"].(map[string]any)["ovs_other_config"] = map[string]any{
+			"type": "map", "required": false, "default": map[string]any{"max-idle": "300000"},
+		}
+		data, err := yaml.Marshal(doc)
+		Expect(err).NotTo(HaveOccurred())
+		blueprint.Data[blueprintDataKey] = string(data)
+		Expect(k8sClient.Update(ctx, blueprint)).To(Succeed())
+		Expect(stage(0)).To(MatchError(ContainSubstring("ovs_other_config is pool-wide")))
+	})
+
+	DescribeTable("discards changes during discovery", func(input string) {
+		r.discover = func(ctx context.Context) (device.Inventory, error) {
+			switch input {
+			case "rail pool":
+				updated := pool.DeepCopy()
+				updated.Spec.NumVfs++
+				Expect(k8sClient.Update(ctx, updated)).To(Succeed())
+			case "plan":
+				params.Spec.Parameters = map[string]string{"planes": "2"}
+				Expect(k8sClient.Update(ctx, params)).To(Succeed())
+			case "blueprint":
+				blueprint.Data[blueprintDataKey] += "\n# new revision"
+				Expect(k8sClient.Update(ctx, blueprint)).To(Succeed())
+			}
+			return planTestInventory(), nil
+		}
+		Expect(stage(0)).To(MatchError(ContainSubstring(input + " changed during discovery")))
+	},
+		Entry("when the pool changes", "rail pool"),
+		Entry("when the plan changes", "plan"),
+		Entry("when the blueprint changes", "blueprint"),
+	)
+
+	It("requires exactly the verified patch pairs in the rendered groups", func() {
+		const group = "[interfaces.groups.rail0]\npfs_plane_map = {eth0 = 0, eth1 = 1}\n"
+		const ports = `patch_port = {name = "patch-xplane-to-br-rail-rail0", peer = "patch-br-rail-rail0-to-xplane"}`
+		check := func(toml string) error { return checkXplaneTopology([]byte(toml), pool.Spec.RailTopology) }
+		Expect(check(group + ports)).To(Succeed())
+		Expect(check(group)).To(MatchError(ContainSubstring("verified patch ports")))
+		Expect(check(group + strings.Replace(ports, "rail0-to-xplane", "rail1-to-xplane", 1))).To(MatchError(ContainSubstring("verified patch ports")))
+		Expect(check(group + ports + "\n[interfaces.groups.other]")).To(MatchError(ContainSubstring("unexpected XPlane interface groups")))
+	})
+
+	It("binds local patch ports only after checking OVS and keeps the plan unchanged", func() {
+		var doc map[string]any
+		Expect(yaml.Unmarshal([]byte(blueprint.Data[blueprintDataKey]), &doc)).To(Succeed())
+		profile := doc["profiles"].(map[string]any)["sample.yaml"].(map[string]any)
+		profile["params_override"] = map[string]any{patchPortsParam: map[string]any{"required": false}}
+		profile["defaults"].(map[string]any)[patchPortsParam] = map[string]any{}
+		feature := doc["features"].(map[string]any)["family"].(map[string]any)["runtime.yaml"].(map[string]any)
+		feature["required_params"].(map[string]any)[patchPortsParam] = map[string]any{"type": "map", "required": false}
+		steps := feature["steps"].([]any)
+		feature["steps"] = steps[:len(steps)-1]
+		doc["features"].(map[string]any)["family"].(map[string]any)["xplane.yaml"] = map[string]any{
+			"name": "xplane", "phase": "boot", "execution_group": "link-runtime", "per_nic": false,
+			"condition": "@params.xplane_patch_ports != @defaults.xplane_patch_ports", "steps": steps[len(steps)-1:],
+		}
+		profile["stages"].(map[string]any)["configure"] = []any{"runtime", "xplane"}
+		doc["templates"] = map[string]any{"spcx/ra24/xplane/xplane.toml.j2": `[interfaces.groups.rail0]
+pfs_plane_map = {eth0 = 0, eth1 = 1}
+patch_port = {name = "{{ params.xplane_patch_ports.rail0.name }}", peer = "{{ params.xplane_patch_ports.rail0.peer }}"}
+`}
+		data, err := yaml.Marshal(doc)
+		Expect(err).NotTo(HaveOccurred())
+		blueprint.Data[blueprintDataKey] = string(data)
+		Expect(k8sClient.Update(ctx, blueprint)).To(Succeed())
+
+		ovs := exec.NewMockAPI(gomock.NewController(GinkgoT()))
+		r.exec = ovs
+		const state = "br-xplane\npatch\npatch-br-rail-rail0-to-xplane\nrail0\nbr-rail-rail0\npatch\npatch-xplane-to-br-rail-rail0"
+		ovs.EXPECT().Execute(gomock.Any()).Return(state, nil)
+		Expect(stage(0)).To(Succeed())
+		path := filepath.Join(roots[0], configPath(fetch()))
+		written, err := os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(written)).To(ContainSubstring(`patch_port = {name = "patch-xplane-to-br-rail-rail0", peer = "patch-br-rail-rail0-to-xplane"}`))
+		Expect(params.Spec.Parameters).NotTo(HaveKey(patchPortsParam))
+		Expect(configPath(fetch())).To(Equal(filepath.Join("/var/run/openvswitch/spectrum-x/plans", string(pool.UID), "xplane.toml")))
+		// Reboot clears /run. The required File mount waits for fresh OVS bindings.
+		Expect(os.Remove(path)).To(Succeed())
+		ovs.EXPECT().Execute(gomock.Any()).Return("", os.ErrNotExist)
+		Expect(stage(0)).To(MatchError(ContainSubstring("read XPlane patch ports")))
+		_, err = os.Stat(path)
+		Expect(os.IsNotExist(err)).To(BeTrue())
+		ovs.EXPECT().Execute(gomock.Any()).Return(state, nil)
+		Expect(stage(0)).To(Succeed())
+
+		ovs.EXPECT().Execute(gomock.Any()).Return(strings.Replace(state, "br-xplane", "br-other", 1), nil)
+		Expect(stage(0)).To(MatchError(ContainSubstring("rail bridges or peers")))
+		ovs.EXPECT().Execute(gomock.Any()).Return(state, nil)
+		pool.Spec.RailTopology[0].SwPlane = 1
+		Expect(stage(0)).To(MatchError(ContainSubstring("inconsistent plane")))
+		unchanged, err := os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(unchanged).To(Equal(written))
+	})
+
 	It("publishes and renders PCI-ordered rails when no blueprint map matches", func() {
 		// Neither NIC matches the authored 0000:03:00.0. Discovery returns rail 1 first.
 		r.discover = func(context.Context) (device.Inventory, error) {
@@ -264,7 +392,9 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Expect(r.xplanePlanInputToPools(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: ns.Name}})).To(BeEmpty())
 		r.hostRoot = filepath.Join(GinkgoT().TempDir(), "not-a-directory")
 		Expect(os.WriteFile(r.hostRoot, []byte("file"), 0o600)).To(Succeed())
-		Expect(r.deployXplane(ctx, k8sClient, pool, scheme.Scheme, ns.Name, operatorConfig)).To(MatchError(ContainSubstring("write xplane configuration")))
+		host, err := r.poolHostPlan(ctx, pool)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(r.deployXplane(ctx, pool, host, operatorConfig)).To(MatchError(ContainSubstring("write xplane configuration")))
 		ds := &appsv1.DaemonSet{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "xplane-ds", Namespace: ns.Name}, ds)).NotTo(Succeed())
 	})

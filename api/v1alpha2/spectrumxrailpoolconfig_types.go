@@ -79,10 +79,9 @@ type SpectrumXRailPoolConfigSpec struct {
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 	// Namespace of the NetworkAttachmentDefinition custom resource
 	NetworkNamespace string `json:"networkNamespace,omitempty"`
-	// OvsConfig is provided for ovs-vswitchd service as other_config option,
-	// in addition to the options set internally by the operator (doca-init,
-	// hw-offload, hw-offload-ct-size, max-idle). Keys matching an internal
-	// option override its value; all other keys are added as-is.
+	// OvsConfig adds or overrides ovs-vswitchd other_config settings.
+	// The base settings come from the selected DMS profile when it provides
+	// ovs_other_config. Otherwise the operator uses its built-in defaults.
 	// +optional
 	OvsConfig map[string]string `json:"ovsConfig,omitempty"`
 	// +kubebuilder:validation:Minimum=1

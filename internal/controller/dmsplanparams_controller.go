@@ -104,7 +104,15 @@ func discoverPlanInventory(ctx context.Context) (device.Inventory, error) {
 	return device.Discover(discoveryContext, device.Options{Timeout: 30 * time.Second})
 }
 
-func buildHostPlan(ctx context.Context, spec dmsv1.DMSPlanSpec, data []byte, discover func(context.Context) (device.Inventory, error)) (*plan.Plan, error) {
+// Keep discovery and the blueprint together when rendering host-local services.
+type hostPlan struct {
+	compiled  *plan.Plan
+	blueprint plan.Blueprint
+	options   plan.BuildOptions
+	inventory device.Inventory
+}
+
+func buildHostPlan(ctx context.Context, spec dmsv1.DMSPlanSpec, data []byte, discover func(context.Context) (device.Inventory, error)) (*hostPlan, error) {
 	blueprint, err := plan.Load(data)
 	if err != nil {
 		return nil, err
@@ -117,15 +125,19 @@ func buildHostPlan(ctx context.Context, spec dmsv1.DMSPlanSpec, data []byte, dis
 	if err != nil {
 		return nil, fmt.Errorf("discover host: %w", err)
 	}
-	return plan.BuildFromInventory(ctx, blueprint, inventory, options)
-}
-
-func (r *DMSPlanParamsReconciler) resolve(ctx context.Context, spec dmsv1.DMSPlanSpec, data []byte) (*dmsv1.TargetMap, error) {
-	compiled, err := buildHostPlan(ctx, spec, data, r.discover)
+	compiled, err := plan.BuildFromInventory(ctx, blueprint, inventory, options)
 	if err != nil {
 		return nil, err
 	}
-	resolved, err := compiled.TargetMap()
+	return &hostPlan{compiled: compiled, blueprint: blueprint, options: options, inventory: inventory}, nil
+}
+
+func (r *DMSPlanParamsReconciler) resolve(ctx context.Context, spec dmsv1.DMSPlanSpec, data []byte) (*dmsv1.TargetMap, error) {
+	in, err := buildHostPlan(ctx, spec, data, r.discover)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := in.compiled.TargetMap()
 	if err != nil {
 		return nil, err
 	}
