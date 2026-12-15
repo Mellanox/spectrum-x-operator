@@ -154,7 +154,7 @@ func main() {
 		mgr.GetClient(),
 		mgr.GetScheme(),
 		&exec.Exec{},
-		hostManager,
+		hostManager.GetNicSriovMode,
 		Options.NodeName,
 	)
 

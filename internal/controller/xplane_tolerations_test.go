@@ -70,7 +70,7 @@ var _ = Describe("xplane DaemonSet toleration updates", func() {
 		r := &SpectrumXRailPoolConfigHostFlowsReconciler{Client: k8sClient, Scheme: scheme.Scheme, ownPod: client.ObjectKeyFromObject(pod)}
 		operatorConfig := &config.OperatorConfig{XPlaneRepository: "example.com", XPlaneImage: "xplane", XPlaneVersion: "test", ImagePullSecrets: []string{"registry-secret"}}
 		deploy := func() {
-			Expect(r.deployXplane(ctx, k8sClient, rpc, scheme.Scheme, ns.Name, operatorConfig)).To(Succeed())
+			Expect(r.deployXplane(ctx, rpc, nil, operatorConfig)).To(Succeed())
 		}
 		deploy()
 		stored := &appsv1.DaemonSet{}
@@ -160,7 +160,7 @@ var _ = Describe("flowcontroller parent tolerations", func() {
 		Expect(r.Create(ctx, existing)).To(Succeed())
 		Expect(r.Delete(ctx, parent)).To(Succeed())
 		pool := &v1alpha2.SpectrumXRailPoolConfig{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: existing.Namespace}}
-		Expect(r.deployXplane(ctx, r.Client, pool, scheme.Scheme, pool.Namespace, &config.OperatorConfig{})).NotTo(Succeed())
+		Expect(r.deployXplane(ctx, pool, nil, &config.OperatorConfig{})).NotTo(Succeed())
 		stored := &appsv1.DaemonSet{}
 		Expect(r.Get(ctx, client.ObjectKeyFromObject(existing), stored)).To(Succeed())
 		Expect(stored.Spec).To(Equal(existing.Spec))
