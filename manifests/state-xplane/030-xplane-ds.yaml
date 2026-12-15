@@ -33,6 +33,7 @@ spec:
         app: xplane
         name: xplane
     spec:
+      serviceAccountName: xplane
       terminationGracePeriodSeconds: 10
       {{- if .ImagePullSecrets }}
       imagePullSecrets:
