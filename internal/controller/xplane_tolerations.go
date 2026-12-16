@@ -54,6 +54,16 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) flowcontrollerOwner(
 	return owner, nil
 }
 
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) parentDaemonSetReader() client.Reader {
+	if r.parentDSReader != nil {
+		return r.parentDSReader
+	}
+	if r.reader != nil {
+		return r.reader
+	}
+	return r.Client
+}
+
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) flowcontrollerTolerations(
 	ctx context.Context,
 ) ([]v1.Toleration, error) {
@@ -63,7 +73,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) flowcontrollerTolerations(
 	}
 	ds := &appsv1.DaemonSet{}
 	key := types.NamespacedName{Namespace: r.ownPod.Namespace, Name: owner.Name}
-	if err := r.Get(ctx, key, ds); err != nil {
+	if err := r.parentDaemonSetReader().Get(ctx, key, ds); err != nil {
 		return nil, fmt.Errorf("failed to get flowcontroller DaemonSet %s: %w", key, err)
 	}
 	if ds.UID != owner.UID {

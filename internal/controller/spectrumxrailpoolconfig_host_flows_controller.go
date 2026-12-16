@@ -47,6 +47,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -116,12 +117,13 @@ const (
 // SpectrumXRailPoolConfigHostFlowsReconciler reconciles a SpectrumXRailPoolConfig object
 type SpectrumXRailPoolConfigHostFlowsReconciler struct {
 	client.Client
-	reader   client.Reader
-	Scheme   *runtime.Scheme
-	exec     exec.API
-	nicMode  func(pci string) string
-	nodeName string
-	ownPod   types.NamespacedName
+	reader         client.Reader
+	parentDSReader client.Reader
+	Scheme         *runtime.Scheme
+	exec           exec.API
+	nicMode        func(pci string) string
+	nodeName       string
+	ownPod         types.NamespacedName
 	// hostRoot prefixes safe-start install paths in tests; empty in production
 	// where /var/lib/spectrum-x and the ovs drop-in dir are bind-mounted.
 	hostRoot string
@@ -587,7 +589,7 @@ var noXPlaneNodes = &v1.Affinity{NodeAffinity: &v1.NodeAffinity{
 
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) suspendXPlane(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig) error {
 	ds := &appsv1.DaemonSet{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: rpc.Namespace, Name: "xplane-ds"}, ds); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: rpc.Namespace, Name: xplaneDaemonSetName}, ds); err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	spec := &ds.Spec.Template.Spec
@@ -1359,9 +1361,11 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) SetupWithManager(
 	nodeName string,
 	ovsWatcher <-chan event.GenericEvent,
 ) error {
-	cfg := config.FromEnv()
 	r.reader = mgr.GetAPIReader()
-	r.ownPod = types.NamespacedName{Namespace: cfg.PodNamespace, Name: cfg.PodName}
+	if r.ownPod == (types.NamespacedName{}) {
+		cfg := config.FromEnv()
+		r.ownPod = types.NamespacedName{Namespace: cfg.PodNamespace, Name: cfg.PodName}
+	}
 	railListerHandler := handler.EnqueueRequestsFromMapFunc(NewNodeRailLister(r.Client, nodeName).ListRailPoolConfigsForNode)
 
 	nodeNameFilter := predicate.NewPredicateFuncs(func(obj client.Object) bool {
@@ -1372,7 +1376,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) SetupWithManager(
 	cidrPool.SetAPIVersion("nv-ipam.nvidia.com/v1alpha1")
 	cidrPool.SetKind("CIDRPool")
 
-	return ctrl.NewControllerManagedBy(mgr).
+	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(
 			&v1alpha2.SpectrumXRailPoolConfig{},
 			builder.WithPredicates(railPoolConfigChanged()),
@@ -1385,12 +1389,12 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) SetupWithManager(
 				ds, ok := obj.(*appsv1.DaemonSet)
 				return ok && equality.Semantic.DeepEqual(ds.Spec.Template.Spec.Affinity, noXPlaneNodes)
 			}),
-		)).
-		Watches(
-			&appsv1.DaemonSet{},
-			handler.EnqueueRequestsFromMapFunc(r.flowcontrollerToRailConfigs),
-			builder.WithPredicates(flowcontrollerTolerationsChanged()),
-		).
+		))
+	if err := r.registerParentDaemonSetWatch(mgr, ctrlBuilder); err != nil {
+		return err
+	}
+
+	return ctrlBuilder.
 		Watches(
 			&v1.Node{},
 			railListerHandler,
@@ -1413,6 +1417,51 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) SetupWithManager(
 		Watches(&v1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.xplanePlanInputToPools)).
 		WatchesRawSource(source.Channel(ovsWatcher, railListerHandler)).
 		Named("spectrumxrailpoolconfig-host-flows").Complete(reconcile.AsReconciler[*v1alpha2.SpectrumXRailPoolConfig](r.Client, r))
+}
+
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) registerParentDaemonSetWatch(
+	mgr ctrl.Manager,
+	ctrlBuilder *builder.Builder,
+) error {
+	if r.ownPod.Namespace == "" || r.ownPod.Name == "" {
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(context.Background(), ownerLookupTimeout)
+	defer cancel()
+
+	ownDSName, err := ResolveFlowControllerDaemonSetName(lookupCtx, r.reader, r.ownPod)
+	if err != nil {
+		return err
+	}
+	if ownDSName == xplaneDaemonSetName {
+		r.parentDSReader = r.Client
+		ctrlBuilder.Watches(
+			&appsv1.DaemonSet{},
+			handler.EnqueueRequestsFromMapFunc(r.flowcontrollerToRailConfigs),
+			builder.WithPredicates(flowcontrollerTolerationsChanged()),
+		)
+		return nil
+	}
+	cacheOpts := ParentDaemonSetCacheOptions(r.ownPod, ownDSName)
+	cacheOpts.HTTPClient = mgr.GetHTTPClient()
+	cacheOpts.Scheme = mgr.GetScheme()
+	cacheOpts.Mapper = mgr.GetRESTMapper()
+
+	parentDSCache, err := cache.New(mgr.GetConfig(), cacheOpts)
+	if err != nil {
+		return fmt.Errorf("create parent DaemonSet cache: %w", err)
+	}
+	if err := mgr.Add(parentDSCache); err != nil {
+		return fmt.Errorf("register parent DaemonSet cache: %w", err)
+	}
+	r.parentDSReader = parentDSCache
+	ctrlBuilder.WatchesRawSource(source.Kind[client.Object](
+		parentDSCache,
+		&appsv1.DaemonSet{},
+		handler.EnqueueRequestsFromMapFunc(r.flowcontrollerToRailConfigs),
+		flowcontrollerTolerationsChanged(),
+	))
+	return nil
 }
 
 // railPoolConfigChanged skips status-only updates so per-node status patches do not re-trigger
