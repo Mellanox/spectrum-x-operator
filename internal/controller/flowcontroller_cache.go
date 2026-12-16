@@ -17,8 +17,15 @@
 package controller
 
 import (
+	"context"
+	"fmt"
+	"time"
+
 	sriovv1 "github.com/k8snetworkplumbingwg/sriov-network-operator/api/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
@@ -27,18 +34,66 @@ import (
 )
 
 const (
-	metadataNameField = "metadata.name"
-	podNodeNameField  = "spec.nodeName"
+	metadataNameField   = "metadata.name"
+	podNodeNameField    = "spec.nodeName"
+	xplaneDaemonSetName = "xplane-ds"
+	ownerLookupTimeout  = 30 * time.Second
 )
 
-// FlowControllerCacheOptions scopes per-node informers and trims cached Node objects.
+// ResolveFlowControllerDaemonSetName returns the controlling DaemonSet name of ownPod,
+// or "" when ownPod is unset, absent, or not controlled by an apps/v1 DaemonSet.
+func ResolveFlowControllerDaemonSetName(
+	ctx context.Context,
+	reader client.Reader,
+	ownPod types.NamespacedName,
+) (string, error) {
+	if ownPod.Namespace == "" || ownPod.Name == "" {
+		return "", nil
+	}
+	pod := &corev1.Pod{}
+	if err := reader.Get(ctx, ownPod, pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to get flowcontroller Pod %s: %w", ownPod, err)
+	}
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil || owner.APIVersion != appsv1.SchemeGroupVersion.String() ||
+		owner.Kind != DaemonSet || owner.Name == "" || owner.UID == "" {
+		return "", nil
+	}
+	return owner.Name, nil
+}
+
+// ParentDaemonSetCacheOptions scopes a dedicated DaemonSet cache to the controlling flowcontroller DaemonSet.
+func ParentDaemonSetCacheOptions(ownPod types.NamespacedName, ownDaemonSetName string) cache.Options {
+	var selector cache.ByObject
+	if ownPod.Namespace != "" {
+		selector.Namespaces = map[string]cache.Config{
+			ownPod.Namespace: {},
+		}
+	}
+	if ownDaemonSetName != "" {
+		selector.Field = fields.OneTermEqualSelector(metadataNameField, ownDaemonSetName)
+	}
+	if selector.Namespaces == nil && selector.Field == nil {
+		return cache.Options{}
+	}
+	return cache.Options{
+		ByObject: map[client.Object]cache.ByObject{
+			&appsv1.DaemonSet{}: selector,
+		},
+	}
+}
+
+// FlowControllerCacheOptions scopes per-node and owned-DaemonSet informers and trims cached Node objects.
 func FlowControllerCacheOptions(nodeName string, ownPod types.NamespacedName) cache.Options {
-	byObject := make(map[client.Object]cache.ByObject, 3)
+	byObject := make(map[client.Object]cache.ByObject, 4)
 	AddFlowControllerCacheObjects(byObject, nodeName, ownPod)
 	return cache.Options{ByObject: byObject}
 }
 
-// AddFlowControllerCacheObjects configures node-scoped selectors for SriovNetworkNodeState and Pod,
+// AddFlowControllerCacheObjects configures scoped selectors for SriovNetworkNodeState, Pod, and xplane-ds,
 // and trims Node objects in cache while keeping cluster-wide Node labels for aggregateSyncStatus.
 func AddFlowControllerCacheObjects(
 	byObject map[client.Object]cache.ByObject,
@@ -47,6 +102,10 @@ func AddFlowControllerCacheObjects(
 ) {
 	byObject[&corev1.Node{}] = cache.ByObject{
 		Transform: trimNodeForCache,
+	}
+	// Owns(&appsv1.DaemonSet{}) and suspendXPlane only manage xplane-ds across pool namespaces.
+	byObject[&appsv1.DaemonSet{}] = cache.ByObject{
+		Field: fields.OneTermEqualSelector(metadataNameField, xplaneDaemonSetName),
 	}
 
 	if nodeName != "" {

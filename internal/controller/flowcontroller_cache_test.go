@@ -43,6 +43,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -156,19 +157,21 @@ func startScopedTestManager(ctx context.Context, mgr manager.Manager) func() {
 }
 
 var _ = Describe("FlowControllerCacheOptions", func() {
-	It("scopes SriovNetworkNodeState to metadata.name and Pod to own namespace, name, and node", func() {
+	It("scopes SriovNetworkNodeState, Pod, and owned DaemonSet while trimming Node objects", func() {
 		byObject := map[client.Object]cache.ByObject{}
 		ownPod := types.NamespacedName{Namespace: "nvidia-network-operator", Name: "flowcontroller-abc"}
 		AddFlowControllerCacheObjects(byObject, "gpu-node-01", ownPod)
 
-		var nodeStateCfg, podCfg, nodeCfg cache.ByObject
-		var hasNodeState, hasPod, hasNode bool
+		var nodeStateCfg, podCfg, dsCfg, nodeCfg cache.ByObject
+		var hasNodeState, hasPod, hasDS, hasNode bool
 		for obj, objCfg := range byObject {
 			switch obj.(type) {
 			case *sriovv1.SriovNetworkNodeState:
 				nodeStateCfg, hasNodeState = objCfg, true
 			case *corev1.Pod:
 				podCfg, hasPod = objCfg, true
+			case *appsv1.DaemonSet:
+				dsCfg, hasDS = objCfg, true
 			case *corev1.Node:
 				nodeCfg, hasNode = objCfg, true
 			}
@@ -190,15 +193,100 @@ var _ = Describe("FlowControllerCacheOptions", func() {
 			"spec.nodeName": "gpu-node-01",
 		})).To(BeFalse())
 
+		Expect(hasDS).To(BeTrue())
+		Expect(dsCfg.Namespaces).To(BeNil())
+		Expect(dsCfg.Field.Matches(fields.Set{"metadata.name": "xplane-ds"})).To(BeTrue())
+		Expect(dsCfg.Field.Matches(fields.Set{"metadata.name": "sriov-device-plugin"})).To(BeFalse())
+
 		Expect(hasNode).To(BeTrue())
 		Expect(nodeCfg.Field).To(BeNil())
 		Expect(nodeCfg.Transform).NotTo(BeNil())
 	})
 
+	It("scopes ParentDaemonSetCacheOptions to own namespace and controlling DaemonSet with namespace fallback", func() {
+		ownPod := types.NamespacedName{Namespace: "nvidia-network-operator", Name: "flowcontroller-abc"}
+
+		scoped := ParentDaemonSetCacheOptions(ownPod, "spectrum-x-flowcontroller")
+		var dsCfg cache.ByObject
+		var hasDS bool
+		for obj, objCfg := range scoped.ByObject {
+			if _, ok := obj.(*appsv1.DaemonSet); ok {
+				dsCfg, hasDS = objCfg, true
+			}
+		}
+		Expect(hasDS).To(BeTrue())
+		Expect(dsCfg.Namespaces).To(HaveKey("nvidia-network-operator"))
+		Expect(dsCfg.Namespaces).To(HaveLen(1))
+		Expect(dsCfg.Field.Matches(fields.Set{"metadata.name": "spectrum-x-flowcontroller"})).To(BeTrue())
+		Expect(dsCfg.Field.Matches(fields.Set{"metadata.name": "sriov-device-plugin"})).To(BeFalse())
+
+		fallback := ParentDaemonSetCacheOptions(ownPod, "")
+		hasDS = false
+		for obj, objCfg := range fallback.ByObject {
+			if _, ok := obj.(*appsv1.DaemonSet); ok {
+				dsCfg, hasDS = objCfg, true
+			}
+		}
+		Expect(hasDS).To(BeTrue())
+		Expect(dsCfg.Namespaces).To(HaveKey("nvidia-network-operator"))
+		Expect(dsCfg.Field).To(BeNil())
+
+		Expect(ParentDaemonSetCacheOptions(types.NamespacedName{}, "").ByObject).To(BeEmpty())
+	})
+
 	It("omits node field selectors when nodeName and ownPod are empty", func() {
 		byObject := map[client.Object]cache.ByObject{}
 		AddFlowControllerCacheObjects(byObject, "", types.NamespacedName{})
-		Expect(byObject).To(HaveLen(1))
+		Expect(byObject).To(HaveLen(2))
+	})
+
+	It("resolves the controlling DaemonSet name and falls back cleanly when absent", func() {
+		isCtrl := true
+		ownedPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "fc-pod",
+				Namespace: "op-ns",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: appsv1.SchemeGroupVersion.String(),
+					Kind:       DaemonSet,
+					Name:       "spectrum-x-flowcontroller",
+					UID:        "ds-uid",
+					Controller: &isCtrl,
+				}},
+			},
+		}
+		rsPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "rs-pod",
+				Namespace: "op-ns",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: appsv1.SchemeGroupVersion.String(),
+					Kind:       "ReplicaSet",
+					Name:       "some-rs",
+					UID:        "rs-uid",
+					Controller: &isCtrl,
+				}},
+			},
+		}
+		orphanPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "orphan-pod", Namespace: "op-ns"},
+		}
+		reader := client.Reader(fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(ownedPod, rsPod, orphanPod).Build())
+
+		name, err := ResolveFlowControllerDaemonSetName(ctx, reader, types.NamespacedName{Namespace: "op-ns", Name: "fc-pod"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(name).To(Equal("spectrum-x-flowcontroller"))
+
+		for _, key := range []types.NamespacedName{
+			{},
+			{Namespace: "op-ns", Name: "missing-pod"},
+			{Namespace: "op-ns", Name: "rs-pod"},
+			{Namespace: "op-ns", Name: "orphan-pod"},
+		} {
+			got, resolveErr := ResolveFlowControllerDaemonSetName(ctx, reader, key)
+			Expect(resolveErr).NotTo(HaveOccurred())
+			Expect(got).To(BeEmpty())
+		}
 	})
 
 	It("trims Node spec, status, annotations, and managedFields including tombstones", func() {
