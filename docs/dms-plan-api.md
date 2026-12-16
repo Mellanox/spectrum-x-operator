@@ -4,9 +4,9 @@
 
 The shared `DMSPlanParams` kind is namespaced (`dms.nvidia.com/v1alpha1`).
 Its `blueprintRef` names a same-namespace ConfigMap containing structured YAML
-in `data["blueprint.yaml"]`. Spectrum-X Operator installs its CRD and owns
-host target-map reconciliation. The schema comes from the
-`github.com/Mellanox/dms-lib/api` version pinned in [go.mod](../go.mod).
+in `data["blueprint.yaml"]`. Network Operator installs the shared CRD and
+reports overlapping node selectors. Spectrum-X Operator resolves the target
+map for each host and publishes it in `status.targetMapByHost`.
 
 `spec.parameters` accepts blueprint-declared values as strings. Supply
 `planes`, `overlay`, and `SP_XGS` there and quote numeric and boolean values in

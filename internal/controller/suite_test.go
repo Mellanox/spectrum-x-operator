@@ -19,8 +19,10 @@ package controller
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -61,6 +63,11 @@ func TestControllers(t *testing.T) {
 var _ = BeforeSuite(func() {
 	logf.SetLogger(zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)))
 
+	By("loading the external DMSPlanParams CRD from the pinned API module")
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/Mellanox/dms-lib/api").CombinedOutput()
+	GinkgoWriter.Printf("DMS API module directory: %s", out)
+	Expect(err).NotTo(HaveOccurred())
+
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
 		// The BinaryAssetsDirectory is only required if you want to run the tests directly
@@ -70,13 +77,14 @@ var _ = BeforeSuite(func() {
 		// the tests directly. When we run make test it will be setup and used automatically.
 		BinaryAssetsDirectory: filepath.Join("..", "..", "bin", "k8s",
 			fmt.Sprintf("1.37.0-%s-%s", runtime.GOOS, runtime.GOARCH)),
+		ErrorIfCRDPathMissing: true,
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "config", "crd", "bases"),
+			filepath.Join(strings.TrimSpace(string(out)), "config", "crd", "bases", "dms.nvidia.com_dmsplanparams.yaml"),
 			"testdata",
 		},
 	}
 
-	var err error
 	// cfg is defined in this file globally.
 	cfg, err = testEnv.Start()
 	Expect(err).NotTo(HaveOccurred())

@@ -89,11 +89,13 @@ API-server publication failures are returned for normal reconciliation retry.
 
 ## Packaging and validation
 
-The shared CRD comes from the pinned `github.com/Mellanox/dms-lib/api` module;
-`make manifests` copies its generated CRD and generates controller RBAC. Install
-that CRD and RBAC before upgrading the flows daemon: its new controller watch
-is required for manager startup. Local
-discovery requires compatible DOCA tools and schemas, host `/sys`, and host
+Install or upgrade Network Operator's `DMSPlanParams` CRD before starting
+the Spectrum-X flows daemon. Its controller watches plans at startup, even
+when no pool references one. Spectrum-X ships its own rail-pool CRD and the
+RBAC needed to read plans and update their status. Controller tests load the
+shared schema directly from the pinned `github.com/Mellanox/dms-lib/api` module.
+
+Local discovery requires compatible DOCA tools and schemas, host `/sys`, and host
 `/dev` for fwctl discovery. This change does not update the daemon's DOCA base
 image. DOCA 3.6 qualification does not establish compatibility with every image.
 
