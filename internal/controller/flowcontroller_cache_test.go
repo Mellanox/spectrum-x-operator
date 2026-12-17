@@ -476,6 +476,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 	)
 
 	It("clears obsolete network fields and removes the secondary policy when switching a narrowed rail to untrustedHost", func() {
+		host := planTestHost(ctx)
 		r := NewSpectrumXRailPoolConfigHostFlowsReconciler(directClient, scheme.Scheme, spxexec.NewMockAPI(gomock.NewController(GinkgoT())), nil, localNodeName)
 		rail := v1alpha2.RailTopology{Name: "rail0", MTU: 9000, IPAM: `{"type":"custom"}`, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf0", "pf1"}}}
 		rpc := &v1alpha2.SpectrumXRailPoolConfig{
@@ -485,7 +486,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 				NetworkNamespace: "workloads", DMSPlanParamsRef: "plan",
 			},
 		}
-		Expect(r.reconcileRailTopology(ctx, rpc, rail, &hostPlan{})).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, host)).To(Succeed())
 		key := types.NamespacedName{Name: rail.Name, Namespace: testNS}
 		ovs := &sriovv1.OVSNetwork{}
 		Expect(directClient.Get(ctx, key, ovs)).To(Succeed())
@@ -493,7 +494,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		Expect(directClient.Update(ctx, ovs)).To(Succeed())
 		rail.IPAM = ""
 		rpc.Spec.NetworkNamespace = ""
-		Expect(r.reconcileRailTopology(ctx, rpc, rail, &hostPlan{})).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, host)).To(Succeed())
 		Expect(directClient.Get(ctx, key, ovs)).To(Succeed())
 		Expect(ovs.Spec.NetworkNamespace).To(BeEmpty())
 		Expect(ovs.Spec.IPAM).To(BeEmpty())
@@ -593,6 +594,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 	})
 
 	It("moves owned SR-IOV selectors off the old nodes when a plan-backed pool becomes empty", func() {
+		host := planTestHost(ctx)
 		r := NewSpectrumXRailPoolConfigHostFlowsReconciler(directClient, scheme.Scheme, nil, nil, localNodeName)
 		rail := v1alpha2.RailTopology{Name: "rail0", MTU: 9000, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf0"}}}
 		rpc := &v1alpha2.SpectrumXRailPoolConfig{
@@ -606,7 +608,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		pool := r.generateSRIOVNetworkPoolConfig(ctx, rpc, settings)
 		pool.Labels = map[string]string{labelOwnerName: rpc.Name}
 		Expect(directClient.Create(ctx, pool)).To(Succeed())
-		Expect(r.reconcileRailTopology(ctx, rpc, rail, &hostPlan{})).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, host)).To(Succeed())
 
 		// A removed rail belonged to a different host. Delete its shared
 		// resources without running any OVS command on this worker.
@@ -614,7 +616,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		previous := rpc.DeepCopy()
 		previous.Spec.NodeSelector = map[string]string{"previous": poolLabelValue}
 		removed := v1alpha2.RailTopology{Name: "removed", MTU: 9000, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf1", "pf2"}}}
-		Expect(r.reconcileRailTopology(ctx, previous, removed, &hostPlan{})).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, previous, removed, host)).To(Succeed())
 
 		rpc.Spec.NodeSelector = map[string]string{"other-pool": poolLabelValue}
 		Expect(r.doReconcile(ctx, rpc)).To(Succeed())
@@ -629,13 +631,14 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 
 		// The temporary key must be pruned when normal server-side apply resumes.
 		rpc.Spec.NodeSelector = map[string]string{"spectrumx-pool": poolLabelValue}
-		Expect(r.reconcileRailTopology(ctx, rpc, rail, &hostPlan{})).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, host)).To(Succeed())
 		restored := &sriovv1.SriovNetworkNodePolicy{}
 		Expect(directClient.Get(ctx, client.ObjectKeyFromObject(policy), restored)).To(Succeed())
 		Expect(restored.Spec.NodeSelector).To(Equal(rpc.Spec.NodeSelector))
 	})
 
 	It("cleans a former worker even when the new worker has already deleted the old policies", func() {
+		host := planTestHost(ctx)
 		const uid = "pool-uid"
 		newWorker := NewSpectrumXRailPoolConfigHostFlowsReconciler(directClient, scheme.Scheme, spxexec.NewMockAPI(gomock.NewController(GinkgoT())), nil, remoteNodeName)
 		remote := &corev1.Node{}
@@ -651,7 +654,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 			},
 			Status: v1alpha2.SpectrumXRailPoolConfigStatus{NodeStates: []v1alpha2.NodeState{{Name: localNodeName, State: v1alpha2.SyncStatusSucceeded, ObservedGeneration: 1}}},
 		}
-		Expect(newWorker.reconcileRailTopology(ctx, rpc, removed, &hostPlan{})).To(Succeed())
+		Expect(newWorker.reconcileRailTopology(ctx, rpc, removed, host)).To(Succeed())
 		rpc.Spec.NodeSelector = map[string]string{"moved": poolLabelValue}
 		rpc.Spec.RailTopology[0].Name = "new"
 		Expect(newWorker.deleteRemovedRailTopologies(ctx, rpc)).To(Succeed())

@@ -28,6 +28,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
+func planTestHost(ctx context.Context) *hostPlan {
+	GinkgoHelper()
+	GinkgoT().Setenv("DMS_SCHEMA_PATH", "testdata/dms/yang")
+	data, err := os.ReadFile("testdata/dms/blueprint.yaml")
+	Expect(err).NotTo(HaveOccurred())
+	host, err := buildHostPlan(ctx, dmsv1.DMSPlanSpec{}, data, func(context.Context) (device.Inventory, error) {
+		return planTestInventory(), nil
+	})
+	Expect(err).NotTo(HaveOccurred())
+	return host
+}
+
 func planTestInventory() device.Inventory {
 	return device.Inventory{Complete: true, Issues: []device.DiscoveryIssue{}, Devices: []device.Device{{
 		ID: "0000:03:00", Type: "1023", SerialNumber: "shared", PartNumber: "", PSID: "", FirmwareVersion: "",
