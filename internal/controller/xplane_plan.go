@@ -210,10 +210,11 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) poolHostPlan(ctx context.Co
 	if err != nil {
 		return nil, err
 	}
-	// A worker-specific default could make daemons alternate the shared
-	// SR-IOV pool configuration, triggering repeated maintenance.
-	if _, found := target.Defaults["ovs_other_config"]; found {
-		return nil, fmt.Errorf("ovs_other_config is pool-wide and cannot be set in target map defaults")
+	// Workers must agree on shared SR-IOV pool and OVSNetwork settings.
+	for _, key := range []string{"ovs_other_config", "SP_XGS"} {
+		if _, found := target.Defaults[key]; found {
+			return nil, fmt.Errorf("%s is pool-wide and cannot be set in target map defaults", key)
+		}
 	}
 
 	// Discovery may take minutes. Verify the inputs against the API server

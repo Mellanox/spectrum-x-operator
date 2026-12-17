@@ -425,7 +425,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopologies(ctx
 	log := log.FromContext(ctx)
 	for _, rt := range rpc.Spec.RailTopology {
 		log.V(1).Info("reconciling rail topology", "railTopology", rt.Name)
-		err := r.reconcileRailTopology(ctx, rpc, rt)
+		err := r.reconcileRailTopology(ctx, rpc, rt, host)
 		if err != nil {
 			return fmt.Errorf("reconcile rail %s: %w", rt.Name, err)
 		}
@@ -458,7 +458,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopologies(ctx
 	return nil
 }
 
-func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig, rt v1alpha2.RailTopology) error {
+func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig, rt v1alpha2.RailTopology, host *hostPlan) error {
 	log := log.FromContext(ctx)
 	log.V(1).Info("reconcileRailTopology started", "railTopology", rt.Name, "pfNames", rt.NicSelector.PfNames)
 
@@ -511,6 +511,12 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 		}
 	}
 
+	// With no selected worker, syncEmptyPoolSelectors only has enough
+	// information to update policy selectors. Preserve the planned network.
+	if !spec.UntrustedHost && spec.DMSPlanParamsRef != "" && host == nil {
+		return nil
+	}
+
 	addVRF := false
 	if rt.CidrPoolRef != "" {
 		isIPv6, err := r.isCidrPoolIPv6(ctx, rt.CidrPoolRef, namespace)
@@ -524,7 +530,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailTopology(ctx c
 		}
 	}
 
-	if err := r.reconcileRailNetwork(ctx, rpc, &rt, ownerLabels, addVRF); err != nil {
+	if err := r.reconcileRailNetwork(ctx, rpc, &rt, ownerLabels, railMetaPlugins(&rt, addVRF, spec, host)); err != nil {
 		return err
 	}
 
@@ -591,7 +597,7 @@ func ownsRailNetwork(network railNetwork, pool string) bool {
 }
 
 func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailNetwork(
-	ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig, rt *v1alpha2.RailTopology, ownerLabels map[string]string, addVRF bool,
+	ctx context.Context, rpc *v1alpha2.SpectrumXRailPoolConfig, rt *v1alpha2.RailTopology, ownerLabels map[string]string, metaPlugins string,
 ) error {
 	key := types.NamespacedName{Name: rt.Name, Namespace: rpc.Namespace}
 	var network, previous railNetwork = &sriovv1.OVSNetwork{}, &sriovv1.SriovNetwork{}
@@ -635,7 +641,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) reconcileRailNetwork(
 	}
 
 	// Preserve SR-IOV defaults, finalizers and fields managed by other clients.
-	configureRailNetwork(network, rpc, rt, addVRF)
+	configureRailNetwork(network, rpc, rt, metaPlugins)
 	if create {
 		network.SetLabels(ownerLabels)
 		return r.Create(ctx, network)
@@ -1584,20 +1590,26 @@ func railIPAM(rt *v1alpha2.RailTopology) string {
 }
 
 // railMetaPlugins returns the meta plugins configuration of the rail topology network.
-func railMetaPlugins(rt *v1alpha2.RailTopology, addVRF bool) string {
-	rdmDeviceName := fmt.Sprintf("rdma_%s", rt.Name)
-	metaPlugins := fmt.Sprintf(`{"type": "rdma", "rdmaQoS": {"tos": %d,"tc": %d}, "args": {"cni": {"rdmaDeviceName": "%s"}}}`, rdmaQoSToS, rdmaQoSTC, rdmDeviceName)
+func railMetaPlugins(rt *v1alpha2.RailTopology, addVRF bool, spec *v1alpha2.SpectrumXRailPoolConfigSpec, host *hostPlan) string {
+	xgs := spec.XGS
+	if host != nil {
+		xgs, _ = host.compiled.Info().Parameters["SP_XGS"].(bool)
+	}
+	qos := fmt.Sprintf(`"tos": %d`, rdmaQoSToS)
+	if spec.UntrustedHost || !xgs {
+		qos += fmt.Sprintf(`,"tc": %d`, rdmaQoSTC)
+	}
+	metaPlugins := fmt.Sprintf(`{"type": "rdma", "rdmaQoS": {%s}, "args": {"cni": {"rdmaDeviceName": %q}}}`, qos, "rdma_"+rt.Name)
 	if addVRF {
 		metaPlugins += fmt.Sprintf(`, {"type": "vrf", "vrfname": %q}`, rt.Name)
 	}
 	return metaPlugins
 }
 
-func configureRailNetwork(network railNetwork, rpc *v1alpha2.SpectrumXRailPoolConfig, rt *v1alpha2.RailTopology, addVRF bool) {
+func configureRailNetwork(network railNetwork, rpc *v1alpha2.SpectrumXRailPoolConfig, rt *v1alpha2.RailTopology, metaPlugins string) {
 	network.SetName(rt.Name)
 	network.SetNamespace(rpc.Namespace)
 	ipam := railIPAM(rt)
-	metaPlugins := railMetaPlugins(rt, addVRF)
 	switch n := network.(type) {
 	case *sriovv1.SriovNetwork:
 		n.Spec.ResourceName = rt.Name

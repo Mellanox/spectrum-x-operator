@@ -450,19 +450,19 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 			foreign = &sriovv1.SriovNetwork{}
 			owned = &sriovv1.OVSNetwork{}
 		}
-		configureRailNetwork(foreign, foreignPool, &rail, false)
+		configureRailNetwork(foreign, foreignPool, &rail, railMetaPlugins(&rail, false, &foreignPool.Spec, nil))
 		Expect(directClient.Create(ctx, foreign)).To(Succeed())
 		key := client.ObjectKeyFromObject(foreign)
 		version := foreign.GetResourceVersion()
 		rpc.Spec.NetworkNamespace = foreignPool.Spec.NetworkNamespace
-		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(MatchError(ContainSubstring("already targets")))
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, nil)).To(MatchError(ContainSubstring("already targets")))
 		Expect(apierrors.IsNotFound(directClient.Get(ctx, key, owned))).To(BeTrue())
 		rpc.Spec.NetworkNamespace = "workloads"
-		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, nil)).To(Succeed())
 		Expect(directClient.Get(ctx, key, owned)).To(Succeed())
 		Expect(owned.GetLabels()).To(HaveKeyWithValue(labelOwnerName, rpc.Name))
 		rpc.Spec.UntrustedHost = !untrusted
-		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(MatchError(ContainSubstring("not owned")))
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, nil)).To(MatchError(ContainSubstring("not owned")))
 		Expect(directClient.Get(ctx, key, owned)).To(Succeed())
 
 		rpc.Spec.RailTopology = nil
@@ -485,7 +485,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 				NetworkNamespace: "workloads", DMSPlanParamsRef: "plan",
 			},
 		}
-		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, &hostPlan{})).To(Succeed())
 		key := types.NamespacedName{Name: rail.Name, Namespace: testNS}
 		ovs := &sriovv1.OVSNetwork{}
 		Expect(directClient.Get(ctx, key, ovs)).To(Succeed())
@@ -493,7 +493,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		Expect(directClient.Update(ctx, ovs)).To(Succeed())
 		rail.IPAM = ""
 		rpc.Spec.NetworkNamespace = ""
-		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, &hostPlan{})).To(Succeed())
 		Expect(directClient.Get(ctx, key, ovs)).To(Succeed())
 		Expect(ovs.Spec.NetworkNamespace).To(BeEmpty())
 		Expect(ovs.Spec.IPAM).To(BeEmpty())
@@ -502,7 +502,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		rpc.Spec.UntrustedHost = true
 		rail.NicSelector.PfNames = []string{"pf0"}
 		rpc.Spec.RailTopology = []v1alpha2.RailTopology{rail}
-		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, nil)).To(Succeed())
 		Expect(r.deleteRemovedRailTopologies(ctx, rpc)).To(Succeed())
 		policy := &sriovv1.SriovNetworkNodePolicy{}
 		Expect(directClient.Get(ctx, key, policy)).To(Succeed())
@@ -526,7 +526,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		userPolicy.Labels = map[string]string{labelOwnerName: rpc.Name, labelRailTopologyName: rail.Name}
 		Expect(directClient.Create(ctx, userPolicy, client.FieldOwner("user"))).To(Succeed())
 
-		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(MatchError(errPolicyNotOwned))
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, nil)).To(MatchError(errPolicyNotOwned))
 		Expect(r.deleteRailTopologyResources(ctx, rpc, rail.Name)).To(Succeed())
 
 		got := &sriovv1.SriovNetworkNodePolicy{}
@@ -555,7 +555,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 			},
 		})
 
-		Expect(apierrors.IsAlreadyExists(r.reconcileRailTopology(ctx, rpc, rail))).To(BeTrue())
+		Expect(apierrors.IsAlreadyExists(r.reconcileRailTopology(ctx, rpc, rail, nil))).To(BeTrue())
 		got := &sriovv1.SriovNetworkNodePolicy{}
 		Expect(directClient.Get(ctx, key, got)).To(Succeed())
 		Expect(got.ResourceVersion).To(Equal(userPolicy.ResourceVersion))
@@ -570,7 +570,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 				NodeSelector: map[string]string{"spectrumx-pool": poolLabelValue}, NumVfs: 2,
 			},
 		}
-		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, nil)).To(Succeed())
 		key := client.ObjectKey{Namespace: testNS, Name: rail.Name}
 		readErr := errors.New("temporary API read failure")
 		r.reader = interceptor.NewClient(fake.NewClientBuilder().WithScheme(scheme.Scheme).Build(), interceptor.Funcs{
@@ -582,7 +582,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 			},
 		})
 
-		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(MatchError(readErr))
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, nil)).To(MatchError(readErr))
 		Expect(r.deleteRailTopologyResources(ctx, rpc, rail.Name)).To(MatchError(readErr))
 		Expect(directClient.Get(ctx, key, &sriovv1.SriovNetworkNodePolicy{})).To(Succeed())
 
@@ -606,7 +606,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		pool := r.generateSRIOVNetworkPoolConfig(ctx, rpc, settings)
 		pool.Labels = map[string]string{labelOwnerName: rpc.Name}
 		Expect(directClient.Create(ctx, pool)).To(Succeed())
-		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, &hostPlan{})).To(Succeed())
 
 		// A removed rail belonged to a different host. Delete its shared
 		// resources without running any OVS command on this worker.
@@ -614,7 +614,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 		previous := rpc.DeepCopy()
 		previous.Spec.NodeSelector = map[string]string{"previous": poolLabelValue}
 		removed := v1alpha2.RailTopology{Name: "removed", MTU: 9000, NicSelector: v1alpha2.NicSelector{PfNames: []string{"pf1", "pf2"}}}
-		Expect(r.reconcileRailTopology(ctx, previous, removed)).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, previous, removed, &hostPlan{})).To(Succeed())
 
 		rpc.Spec.NodeSelector = map[string]string{"other-pool": poolLabelValue}
 		Expect(r.doReconcile(ctx, rpc)).To(Succeed())
@@ -629,7 +629,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 
 		// The temporary key must be pruned when normal server-side apply resumes.
 		rpc.Spec.NodeSelector = map[string]string{"spectrumx-pool": poolLabelValue}
-		Expect(r.reconcileRailTopology(ctx, rpc, rail)).To(Succeed())
+		Expect(r.reconcileRailTopology(ctx, rpc, rail, &hostPlan{})).To(Succeed())
 		restored := &sriovv1.SriovNetworkNodePolicy{}
 		Expect(directClient.Get(ctx, client.ObjectKeyFromObject(policy), restored)).To(Succeed())
 		Expect(restored.Spec.NodeSelector).To(Equal(rpc.Spec.NodeSelector))
@@ -651,7 +651,7 @@ var _ = Describe("Node-scoped flowcontroller cache and reconciler against envtes
 			},
 			Status: v1alpha2.SpectrumXRailPoolConfigStatus{NodeStates: []v1alpha2.NodeState{{Name: localNodeName, State: v1alpha2.SyncStatusSucceeded, ObservedGeneration: 1}}},
 		}
-		Expect(newWorker.reconcileRailTopology(ctx, rpc, removed)).To(Succeed())
+		Expect(newWorker.reconcileRailTopology(ctx, rpc, removed, &hostPlan{})).To(Succeed())
 		rpc.Spec.NodeSelector = map[string]string{"moved": poolLabelValue}
 		rpc.Spec.RailTopology[0].Name = "new"
 		Expect(newWorker.deleteRemovedRailTopologies(ctx, rpc)).To(Succeed())

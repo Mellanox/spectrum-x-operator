@@ -4,7 +4,9 @@
 
 Set `SpectrumXRailPoolConfig.spec.dmsPlanParamsRef` to a DMSPlanParams in the pool's namespace. Its selector must cover every pool node. The structured blueprint must select the `spcx-doca-xplane-boot` service and a supported ra22 or ra24 TOML artifact for `host-k8s`.
 
-When `spec.untrustedHost` is true, the pool ignores `dmsPlanParamsRef` and `ovsConfig`. SPX uses legacy eSwitch mode, creates a `SriovNetwork` for each rail and keeps RDMA exclusive. Switching to this mode removes the pool's XPlane DaemonSet and local startup configuration. Each worker removes its pool-tagged OVS rails when OVS is available. Before switching an existing installation, let SPX reconcile the trusted pool once to tag its bridges. Set `untrustedHost` back to `false` to restore the usual OVS and XPlane configuration.
+For XGS, the RDMA plugin in each `OVSNetwork` keeps `tos: 96` and omits `tc`. With `dmsPlanParamsRef: ""`, set `spec.xgs: true` on the pool to enable this behavior. With a named plan, the compiled `SP_XGS` parameter takes precedence, including profile defaults. A false or absent parameter keeps `tc: 96`. The setting is shared across workers, so `SP_XGS` cannot be a target map default.
+
+When `spec.untrustedHost` is true, the pool ignores `dmsPlanParamsRef`, `xgs` and `ovsConfig`. You may omit the plan reference. SPX uses legacy eSwitch mode, creates a `SriovNetwork` for each rail and keeps RDMA exclusive. Switching to this mode removes the pool's XPlane DaemonSet and local startup configuration. Each worker removes its pool-tagged OVS rails when OVS is available. Before switching an existing installation, let SPX reconcile the trusted pool once to tag its bridges. Set `untrustedHost` back to `false` to restore the usual OVS and XPlane configuration.
 
 The xplane plan uses the referenced resource's string `parameters` and optional explicit `targetMap` with local inventory. The same build options are used for host binding resolution. See [DMS host plan bindings](dms-plan-params.md#inputs).
 

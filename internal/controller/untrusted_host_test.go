@@ -35,9 +35,9 @@ var _ = Describe("untrustedHost", func() {
 	rt := &v1alpha2.RailTopology{Name: "rail-1", MTU: 9000, CidrPoolRef: "pool"}
 
 	It("generates a SriovNetwork with ipam and meta plugins", func() {
-		spec := &v1alpha2.SpectrumXRailPoolConfigSpec{NetworkNamespace: "workloads", UntrustedHost: true}
+		spec := &v1alpha2.SpectrumXRailPoolConfigSpec{NetworkNamespace: "workloads", UntrustedHost: true, XGS: true}
 		n := &sriovv1.SriovNetwork{}
-		configureRailNetwork(n, &v1alpha2.SpectrumXRailPoolConfig{ObjectMeta: metav1.ObjectMeta{Namespace: namespace}, Spec: *spec}, rt, true)
+		configureRailNetwork(n, &v1alpha2.SpectrumXRailPoolConfig{ObjectMeta: metav1.ObjectMeta{Namespace: namespace}, Spec: *spec}, rt, railMetaPlugins(rt, true, spec, nil))
 		Expect(n.Name).To(Equal("rail-1"))
 		Expect(n.Namespace).To(Equal(namespace))
 		Expect(n.Spec.ResourceName).To(Equal("rail-1"))
@@ -45,6 +45,7 @@ var _ = Describe("untrustedHost", func() {
 		Expect(n.Spec.IPAM).To(ContainSubstring(`"poolName": "pool"`))
 		Expect(n.Spec.MetaPluginsConfig).To(ContainSubstring(`"type": "rdma"`))
 		Expect(n.Spec.MetaPluginsConfig).To(ContainSubstring(`"type": "vrf"`))
+		Expect(n.Spec.MetaPluginsConfig).To(ContainSubstring(`"tc": 96`))
 	})
 
 	It("uses legacy eswitch mode without devlink params or bridge in node policies", func() {

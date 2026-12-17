@@ -29,16 +29,20 @@ var _ = Describe("DMS plan API admission", func() {
 		}
 	})
 
-	It("accepts an explicitly empty plan reference", func() {
+	It("accepts XGS with an explicitly empty plan reference", func() {
+		pool.Spec.XGS = true
 		Expect(k8sClient.Create(ctx, pool, client.DryRunAll)).To(Succeed())
+		Expect(pool.Spec.XGS).To(BeTrue())
 	})
 
-	It("requires the plan reference field", func() {
+	It("only allows untrusted hosts to omit the plan reference", func() {
 		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pool)
 		Expect(err).NotTo(HaveOccurred())
 		unstructured.RemoveNestedField(obj, "spec", "dmsPlanParamsRef")
 		Expect(k8sClient.Create(ctx, &unstructured.Unstructured{Object: obj}, client.DryRunAll)).
-			To(MatchError(ContainSubstring("spec.dmsPlanParamsRef: Required value")))
+			To(MatchError(ContainSubstring("dmsPlanParamsRef is required")))
+		Expect(unstructured.SetNestedField(obj, true, "spec", "untrustedHost")).To(Succeed())
+		Expect(k8sClient.Create(ctx, &unstructured.Unstructured{Object: obj}, client.DryRunAll)).To(Succeed())
 	})
 
 	It("accepts a named plan reference", func() {

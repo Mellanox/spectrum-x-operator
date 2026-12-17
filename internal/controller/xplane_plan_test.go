@@ -336,6 +336,43 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Entry("without a DMS plan", false),
 	)
 
+	It("updates the OVSNetwork traffic class from the plan or the standalone pool setting", func() {
+		ensureExtraSRIOVCRDsInstalled()
+		rt := pool.Spec.RailTopology[0]
+		rt.NicSelector.PfNames = []string{"eth0"}
+		check := func(host *hostPlan, expected string) {
+			Expect(r.reconcileRailTopology(ctx, pool, rt, host)).To(Succeed())
+			network := &sriovv1.OVSNetwork{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: rt.Name, Namespace: ns.Name}, network)).To(Succeed())
+			Expect(network.Spec.MetaPluginsConfig).To(MatchJSON(`{"type":"rdma","rdmaQoS":` + expected + `,"args":{"cni":{"rdmaDeviceName":"rdma_rail0"}}}`))
+		}
+		const withTC = `{"tos":96,"tc":96}`
+		const withoutTC = `{"tos":96}`
+
+		By("using the blueprint's true default even when the pool flag is false")
+		host, err := r.poolHostPlan(ctx, pool)
+		Expect(err).NotTo(HaveOccurred())
+		check(host, withoutTC)
+
+		By("leaving the network unchanged when no worker can compile the plan")
+		check(nil, withoutTC)
+
+		By("honoring the plan's explicit false even when the pool flag is true")
+		pool.Spec.XGS = true
+		Expect(k8sClient.Update(ctx, pool)).To(Succeed())
+		params.Spec.Parameters = map[string]string{"SP_XGS": "false"}
+		Expect(k8sClient.Update(ctx, params)).To(Succeed())
+		host, err = r.poolHostPlan(ctx, pool)
+		Expect(err).NotTo(HaveOccurred())
+		check(host, withTC)
+
+		By("using the pool flag once the reference is removed")
+		pool.Spec.DMSPlanParamsRef = ""
+		check(nil, withoutTC)
+		pool.Spec.XGS = false
+		check(nil, withTC)
+	})
+
 	It("suspends XPlane after the last multiplane rail is removed and restores it when the rail returns", func() {
 		ensureExtraSRIOVCRDsInstalled()
 		Expect(stage(0)).To(Succeed())
@@ -380,11 +417,11 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(written)).To(Equal(ovsContent))
 	})
-	It("rejects per-host OVS defaults before applying shared settings", func() {
+	DescribeTable("rejects per-host defaults for shared settings", func(key string, value any) {
 		var doc map[string]any
 		Expect(yaml.Unmarshal([]byte(blueprint.Data[blueprintDataKey]), &doc)).To(Succeed())
 		target := doc["targetMaps"].(map[string]any)["test.yaml"].(map[string]any)
-		target["defaults"] = map[string]any{"ovs_other_config": map[string]any{"max-idle": "100"}}
+		target["defaults"] = map[string]any{key: value}
 		feature := doc["features"].(map[string]any)["family"].(map[string]any)["runtime.yaml"].(map[string]any)
 		feature["required_params"].(map[string]any)["ovs_other_config"] = map[string]any{
 			"type": "map", "required": false, "default": map[string]any{"max-idle": "300000"},
@@ -393,8 +430,11 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		Expect(err).NotTo(HaveOccurred())
 		blueprint.Data[blueprintDataKey] = string(data)
 		Expect(k8sClient.Update(ctx, blueprint)).To(Succeed())
-		Expect(stage(0)).To(MatchError(ContainSubstring("ovs_other_config is pool-wide")))
-	})
+		Expect(stage(0)).To(MatchError(ContainSubstring(key + " is pool-wide")))
+	},
+		Entry("OVS config", "ovs_other_config", map[string]any{"max-idle": "100"}),
+		Entry("XGS", "SP_XGS", false),
+	)
 
 	DescribeTable("discards changes during discovery", func(input string) {
 		r.discover = func(ctx context.Context) (device.Inventory, error) {

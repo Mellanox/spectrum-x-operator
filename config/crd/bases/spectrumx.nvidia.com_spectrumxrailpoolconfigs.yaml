@@ -51,7 +51,7 @@ spec:
               dmsPlanParamsRef:
                 description: |-
                   DMSPlanParamsRef selects the same-namespace DMS plan supplying xplane configuration.
-                  An empty string selects the existing OVS-based configuration.
+                  Set it to "" for OVS without a plan. Untrusted hosts may omit it.
                 type: string
               draEnabled:
                 default: true
@@ -148,11 +148,18 @@ spec:
                   admin-down so pods receive a link-down notification.
                   Defaults to true when not set.
                 type: boolean
+              xgs:
+                description: |-
+                  XGS omits the RDMA traffic class from OVSNetworks without a plan.
+                  With a plan, the resolved SP_XGS parameter controls this instead.
+                type: boolean
             required:
-            - dmsPlanParamsRef
             - numVfs
             - railTopology
             type: object
+            x-kubernetes-validations:
+            - message: dmsPlanParamsRef is required unless untrustedHost is true
+              rule: self.untrustedHost || has(self.dmsPlanParamsRef)
           status:
             description: SpectrumXRailPoolConfigStatus defines the observed state
               of SpectrumXRailPoolConfig.
