@@ -427,7 +427,7 @@ var _ = Describe("reconcileRailTopology SriovNetworkNodePolicy numVfs", func() {
 			},
 		}
 
-		Expect(reconciler.reconcileRailTopology(ctx, rpc, rpc.Spec.RailTopology[0])).To(Succeed())
+		Expect(reconciler.reconcileRailTopology(ctx, rpc, rpc.Spec.RailTopology[0], nil)).To(Succeed())
 
 		primary := &sriovv1.SriovNetworkNodePolicy{}
 		Expect(fakeClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: railName}, primary)).To(Succeed())
@@ -456,7 +456,7 @@ var _ = Describe("reconcileRailTopology SriovNetworkNodePolicy numVfs", func() {
 			},
 		}
 
-		Expect(reconciler.reconcileRailTopology(ctx, rpc, rpc.Spec.RailTopology[0])).To(Succeed())
+		Expect(reconciler.reconcileRailTopology(ctx, rpc, rpc.Spec.RailTopology[0], nil)).To(Succeed())
 
 		primary := &sriovv1.SriovNetworkNodePolicy{}
 		Expect(fakeClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: railName}, primary)).To(Succeed())

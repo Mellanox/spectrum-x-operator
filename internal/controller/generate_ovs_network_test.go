@@ -40,7 +40,8 @@ var _ = Describe("configureRailNetwork for OVS", func() {
 
 	generate := func(rt *v1alpha2.RailTopology, addVRF bool) *sriovv1.OVSNetwork {
 		n := &sriovv1.OVSNetwork{}
-		configureRailNetwork(n, &v1alpha2.SpectrumXRailPoolConfig{ObjectMeta: metav1.ObjectMeta{Namespace: namespace}}, rt, addVRF)
+		pool := &v1alpha2.SpectrumXRailPoolConfig{ObjectMeta: metav1.ObjectMeta{Namespace: namespace}}
+		configureRailNetwork(n, pool, rt, railMetaPlugins(rt, addVRF, &pool.Spec, nil))
 		return n
 	}
 
@@ -54,6 +55,15 @@ var _ = Describe("configureRailNetwork for OVS", func() {
 		Entry("addVRF=false", "rail-1", false),
 		Entry("addVRF=true", "rail-1", true),
 	)
+
+	It("preserves the VRF plugin and ToS when XGS omits tc", func() {
+		spec := &v1alpha2.SpectrumXRailPoolConfigSpec{XGS: true}
+		plugins := railMetaPlugins(&v1alpha2.RailTopology{Name: "rail0"}, true, spec, nil)
+		Expect("[" + plugins + "]").To(MatchJSON(`[
+			{"type":"rdma","rdmaQoS":{"tos":96},"args":{"cni":{"rdmaDeviceName":"rdma_rail0"}}},
+			{"type":"vrf","vrfname":"rail0"}
+		]`))
+	})
 
 	DescribeTable("VRF meta-plugin",
 		func(addVRF bool, expectVRF bool) {

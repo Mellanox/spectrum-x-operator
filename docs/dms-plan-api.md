@@ -23,7 +23,8 @@ target. Replace it with a real device mapping or omit `spec.targetMap` for
 SpectrumXRailPoolConfig references a plan in its own namespace with
 `spec.dmsPlanParamsRef`.
 
-Pool manifests must include `dmsPlanParamsRef`. Set it to the name of a
+Trusted pools must include `dmsPlanParamsRef`. Set it to the name of a
 same-namespace plan to use the planner's xplane configuration, or to `""`
-to use the existing OVS configuration. NCO selects the same plan by name with
+to use the existing OVS configuration. Pools with `untrustedHost: true` may
+omit the reference. NCO selects the same plan by name with
 `spec.planRef` on a NicConfigurationTemplate in that namespace.
