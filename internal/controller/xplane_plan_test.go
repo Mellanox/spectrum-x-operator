@@ -11,6 +11,7 @@ import (
 
 	dmsv1 "github.com/Mellanox/dms-lib/api/v1alpha1"
 	"github.com/Mellanox/dms-lib/pkg/device"
+	"github.com/Mellanox/dms-lib/pkg/plan"
 	"github.com/golang/mock/gomock"
 	sriovv1 "github.com/k8snetworkplumbingwg/sriov-network-operator/api/v1"
 	. "github.com/onsi/ginkgo/v2"
@@ -371,6 +372,328 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		check(nil, withoutTC)
 		pool.Spec.XGS = false
 		check(nil, withTC)
+	})
+
+	It("updates OVSNetwork tos and tc from blueprint knobs and omits fields set to -1", func() {
+		ensureExtraSRIOVCRDsInstalled()
+		updateBlueprint := func(extraSteps []map[string]any) {
+			var doc map[string]any
+			Expect(yaml.Unmarshal([]byte(blueprint.Data[blueprintDataKey]), &doc)).To(Succeed())
+			feature := doc["features"].(map[string]any)["family"].(map[string]any)["runtime.yaml"].(map[string]any)
+			reqParams := feature["required_params"].(map[string]any)
+			reqParams["roce_tos"] = map[string]any{"type": "int", "default": 48}
+			reqParams["roce_tc"] = map[string]any{"type": "int", "default": 32}
+			baseStep := map[string]any{"type": "knob", "path": "/nvidia/cc/slot/[0]", "values": map[string]any{"enabled": true}}
+			steps := append([]any{baseStep}, func() []any {
+				out := make([]any, len(extraSteps))
+				for i, s := range extraSteps {
+					out[i] = s
+				}
+				return out
+			}()...)
+			feature["steps"] = steps
+			data, err := yaml.Marshal(doc)
+			Expect(err).NotTo(HaveOccurred())
+			blueprint.Data[blueprintDataKey] = string(data)
+			Expect(k8sClient.Update(ctx, blueprint)).To(Succeed())
+		}
+
+		updateBlueprint([]map[string]any{{
+			"type":         "knob",
+			"path":         "/nvidia/roce/tos",
+			"target_class": "pf_rdma_scope",
+			"values": map[string]any{
+				"value":         "@params.roce_tos",
+				"traffic-class": "@params.roce_tc",
+			},
+		}})
+
+		rt := pool.Spec.RailTopology[0]
+		rt.NicSelector.PfNames = []string{"eth0"}
+		check := func(planParams map[string]string, expected string) {
+			params.Spec.Parameters = planParams
+			Expect(k8sClient.Update(ctx, params)).To(Succeed())
+			host, err := r.poolHostPlan(ctx, pool)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(r.reconcileRailTopology(ctx, pool, rt, host)).To(Succeed())
+			network := &sriovv1.OVSNetwork{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: rt.Name, Namespace: ns.Name}, network)).To(Succeed())
+			Expect(network.Spec.MetaPluginsConfig).To(MatchJSON(`{"type":"rdma","rdmaQoS":` + expected + `,"args":{"cni":{"rdmaDeviceName":"rdma_rail0"}}}`))
+		}
+
+		By("using blueprint defaults via @params references")
+		check(nil, `{"tos":48,"tc":32}`)
+
+		By("using explicit plan values for @params references")
+		check(map[string]string{"roce_tos": "106", "roce_tc": "12"}, `{"tos":106,"tc":12}`)
+
+		By("omitting tc when set to -1")
+		check(map[string]string{"roce_tos": "106", "roce_tc": "-1"}, `{"tos":106}`)
+
+		By("omitting tos when set to -1")
+		check(map[string]string{"roce_tos": "-1", "roce_tc": "12"}, `{"tc":12}`)
+
+		By("omitting both tos and tc when both are set to -1")
+		check(map[string]string{"roce_tos": "-1", "roce_tc": "-1"}, `{}`)
+
+		By("supporting explicit /nvidia/qos/ets/tc-mapping/[N] and literal knob values")
+		updateBlueprint([]map[string]any{
+			{
+				"type":         "knob",
+				"path":         "/nvidia/roce/tos",
+				"target_class": "pf_rdma_scope",
+				"values":       map[string]any{"value": 64},
+			},
+			{
+				"type":         "knob",
+				"path":         "/nvidia/qos/ets/tc-mapping/[1]",
+				"target_class": "pf_rdma_scope",
+				"values":       map[string]any{"traffic-class": 96},
+			},
+		})
+		check(nil, `{"tos":64,"tc":96}`)
+
+		By("keeping SriovNetwork defaults unchanged for untrusted hosts")
+		host, err := r.poolHostPlan(ctx, pool)
+		Expect(err).NotTo(HaveOccurred())
+		untrustedSpec := pool.Spec
+		untrustedSpec.UntrustedHost = true
+		Expect(railMetaPlugins(&rt, false, &untrustedSpec, host)).To(MatchJSON(`{"type":"rdma","rdmaQoS":{"tos":96,"tc":96},"args":{"cni":{"rdmaDeviceName":"rdma_rail0"}}}`))
+	})
+
+	It("ignores inactive conditional QoS features when extracting tos and tc", func() {
+		ensureExtraSRIOVCRDsInstalled()
+		var doc map[string]any
+		Expect(yaml.Unmarshal([]byte(blueprint.Data[blueprintDataKey]), &doc)).To(Succeed())
+		profile := doc["profiles"].(map[string]any)["sample.yaml"].(map[string]any)
+		profile["stages"].(map[string]any)["configure"] = []any{"runtime", "qos-xgs", "qos-non-xgs"}
+		family := doc["features"].(map[string]any)["family"].(map[string]any)
+		family["qos-xgs.yaml"] = map[string]any{
+			"name": "qos-xgs", "stage": "configure", "phase": "boot",
+			"execution_group": "link-runtime", "per_nic": true,
+			"condition": "@params.SP_XGS == true",
+			"steps": []any{map[string]any{
+				"type": "knob", "path": "/nvidia/roce/tos",
+				"values": map[string]any{"value": 106, "traffic-class": -1},
+			}},
+		}
+		family["qos-non-xgs.yaml"] = map[string]any{
+			"name": "qos-non-xgs", "stage": "configure", "phase": "boot",
+			"execution_group": "link-runtime", "per_nic": true,
+			"condition": "@params.SP_XGS == false",
+			"steps": []any{map[string]any{
+				"type": "knob", "path": "/nvidia/roce/tos",
+				"values": map[string]any{"value": 48, "traffic-class": 32},
+			}},
+		}
+		data, err := yaml.Marshal(doc)
+		Expect(err).NotTo(HaveOccurred())
+		blueprint.Data[blueprintDataKey] = string(data)
+		Expect(k8sClient.Update(ctx, blueprint)).To(Succeed())
+
+		rt := pool.Spec.RailTopology[0]
+		rt.NicSelector.PfNames = []string{"eth0"}
+		check := func(spxgs, expected string) {
+			params.Spec.Parameters = map[string]string{"SP_XGS": spxgs}
+			Expect(k8sClient.Update(ctx, params)).To(Succeed())
+			host, err := r.poolHostPlan(ctx, pool)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(r.reconcileRailTopology(ctx, pool, rt, host)).To(Succeed())
+			network := &sriovv1.OVSNetwork{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: rt.Name, Namespace: ns.Name}, network)).To(Succeed())
+			Expect(network.Spec.MetaPluginsConfig).To(MatchJSON(`{"type":"rdma","rdmaQoS":` + expected + `,"args":{"cni":{"rdmaDeviceName":"rdma_rail0"}}}`))
+		}
+
+		By("applying qos-xgs and ignoring inactive qos-non-xgs when SP_XGS is true")
+		check("true", `{"tos":106}`)
+
+		By("applying qos-non-xgs and ignoring inactive qos-xgs when SP_XGS is false")
+		check("false", `{"tos":48,"tc":32}`)
+
+		By("rejecting a parameter used only in a QoS condition when set in target map defaults")
+		Expect(yaml.Unmarshal([]byte(blueprint.Data[blueprintDataKey]), &doc)).To(Succeed())
+		family = doc["features"].(map[string]any)["family"].(map[string]any)
+		qosXGS := family["qos-xgs.yaml"].(map[string]any)
+		qosXGS["required_params"] = map[string]any{
+			"enable_qos": map[string]any{"type": "enum", "allowed": []any{true, false}, "default": false},
+		}
+		qosXGS["condition"] = "@params.enable_qos == true"
+		target := doc["targetMaps"].(map[string]any)["test.yaml"].(map[string]any)
+		target["defaults"] = map[string]any{"enable_qos": true}
+		data, err = yaml.Marshal(doc)
+		Expect(err).NotTo(HaveOccurred())
+		blueprint.Data[blueprintDataKey] = string(data)
+		Expect(k8sClient.Update(ctx, blueprint)).To(Succeed())
+		_, err = r.poolHostPlan(ctx, pool)
+		Expect(err).To(MatchError(ContainSubstring("enable_qos is pool-wide")))
+	})
+
+	It("inherits parent profile QoS and applies child overrides including -1", func() {
+		ensureExtraSRIOVCRDsInstalled()
+		var doc map[string]any
+		Expect(yaml.Unmarshal([]byte(blueprint.Data[blueprintDataKey]), &doc)).To(Succeed())
+		profiles := doc["profiles"].(map[string]any)
+		profiles["base.yaml"] = map[string]any{
+			"name": "base", "family": "test", "deployable": false,
+			"stages": map[string]any{
+				"prepare":   []any{"prepare"},
+				"configure": []any{"runtime", "qos-parent"},
+			},
+			"defaults": map[string]any{"planes": 1},
+		}
+		profiles["child-inherit.yaml"] = map[string]any{
+			"name": "child-inherit", "extends": "base", "family": "test", "deployable": true,
+		}
+		profiles["child-override.yaml"] = map[string]any{
+			"name": "child-override", "extends": "base", "family": "test", "deployable": true,
+			"stages": map[string]any{
+				"configure": []any{"qos-child"},
+			},
+		}
+		family := doc["features"].(map[string]any)["family"].(map[string]any)
+		family["qos-parent.yaml"] = map[string]any{
+			"name": "qos-parent", "stage": "configure", "phase": "boot",
+			"execution_group": "link-runtime", "per_nic": true,
+			"steps": []any{map[string]any{
+				"type": "knob", "path": "/nvidia/roce/tos",
+				"values": map[string]any{"value": 48, "traffic-class": 32},
+			}},
+		}
+		family["qos-child.yaml"] = map[string]any{
+			"name": "qos-child", "stage": "configure", "phase": "boot",
+			"execution_group": "link-runtime", "per_nic": true,
+			"steps": []any{map[string]any{
+				"type": "knob", "path": "/nvidia/roce/tos",
+				"values": map[string]any{"value": 106, "traffic-class": -1},
+			}},
+		}
+		data, err := yaml.Marshal(doc)
+		Expect(err).NotTo(HaveOccurred())
+		blueprint.Data[blueprintDataKey] = string(data)
+		Expect(k8sClient.Update(ctx, blueprint)).To(Succeed())
+
+		rt := pool.Spec.RailTopology[0]
+		rt.NicSelector.PfNames = []string{"eth0"}
+		check := func(profileName, expected string) {
+			params.Spec.Profile = profileName
+			Expect(k8sClient.Update(ctx, params)).To(Succeed())
+			host, err := r.poolHostPlan(ctx, pool)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(r.reconcileRailTopology(ctx, pool, rt, host)).To(Succeed())
+			network := &sriovv1.OVSNetwork{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: rt.Name, Namespace: ns.Name}, network)).To(Succeed())
+			Expect(network.Spec.MetaPluginsConfig).To(MatchJSON(`{"type":"rdma","rdmaQoS":` + expected + `,"args":{"cni":{"rdmaDeviceName":"rdma_rail0"}}}`))
+		}
+
+		By("inheriting tos and tc from the parent profile")
+		check("child-inherit", `{"tos":48,"tc":32}`)
+
+		By("applying child profile overrides including -1 to omit tc")
+		check("child-override", `{"tos":106}`)
+	})
+
+	It("returns errors instead of falling back when RDMA QoS extraction fails", func() {
+		_, err := extractPlanRDMAQoS([]byte("::: /nvidia/roce/tos\n\t["), plan.PlanInfo{Profile: "sample"})
+		Expect(err).To(MatchError(ContainSubstring("parse blueprint for RDMA QoS")))
+
+		badCondYAML := `
+profiles:
+  sample.yaml:
+    name: sample
+    stages: {configure: [qos]}
+features:
+  family:
+    qos.yaml:
+      name: qos
+      stage: configure
+      condition: "not_a_bool"
+      steps:
+      - type: knob
+        path: /nvidia/roce/tos
+        values: {value: 48}
+`
+		_, err = extractPlanRDMAQoS([]byte(badCondYAML), plan.PlanInfo{Profile: "sample"})
+		Expect(err).To(MatchError(ContainSubstring(`feature "qos" condition`)))
+
+		badParamYAML := `
+profiles:
+  sample.yaml:
+    name: sample
+    stages: {configure: [qos]}
+features:
+  family:
+    qos.yaml:
+      name: qos
+      stage: configure
+      steps:
+      - type: knob
+        path: /nvidia/roce/tos
+        values: {value: "@params.roce_tos"}
+`
+		_, err = extractPlanRDMAQoS([]byte(badParamYAML), plan.PlanInfo{
+			Profile:    "sample",
+			Parameters: map[string]any{"roce_tos": "not-an-int"},
+		})
+		Expect(err).To(MatchError(ContainSubstring(`non-integer value`)))
+	})
+
+	It("evaluates negated comparisons with comparison before not", func() {
+		negCondYAML := `
+profiles:
+  sample.yaml:
+    name: sample
+    stages: {configure: [qos]}
+features:
+  family:
+    qos.yaml:
+      name: qos
+      stage: configure
+      steps:
+      - type: knob
+        path: /nvidia/roce/tos
+        condition: "not @params.roce_tc == -1"
+        values: {value: 48, traffic-class: "@params.roce_tc"}
+`
+		got, err := extractPlanRDMAQoS([]byte(negCondYAML), plan.PlanInfo{
+			Profile:    "sample",
+			Parameters: map[string]any{"roce_tc": -1},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.tos).To(BeNil())
+		Expect(got.tc).To(BeNil())
+
+		got, err = extractPlanRDMAQoS([]byte(negCondYAML), plan.PlanInfo{
+			Profile:    "sample",
+			Parameters: map[string]any{"roce_tc": 3},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.tos).To(Equal(ptr.To(48)))
+		Expect(got.tc).To(Equal(ptr.To(3)))
+	})
+
+	It("preserves operator keywords inside quoted strings in conditions", func() {
+		quotedCondYAML := `
+profiles:
+  sample.yaml:
+    name: sample
+    stages: {configure: [qos]}
+features:
+  family:
+    qos.yaml:
+      name: qos
+      stage: configure
+      condition: "@params.text == 'not' and @params.mode == \"True or False\""
+      steps:
+      - type: knob
+        path: /nvidia/roce/tos
+        values: {value: 48}
+`
+		got, err := extractPlanRDMAQoS([]byte(quotedCondYAML), plan.PlanInfo{
+			Profile:    "sample",
+			Parameters: map[string]any{"text": "not", "mode": "True or False"},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.tos).To(Equal(ptr.To(48)))
 	})
 
 	It("suspends XPlane after the last multiplane rail is removed and restores it when the rail returns", func() {
