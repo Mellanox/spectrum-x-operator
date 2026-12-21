@@ -110,6 +110,7 @@ type hostPlan struct {
 	blueprint plan.Blueprint
 	options   plan.BuildOptions
 	inventory device.Inventory
+	rdmaQoS   planRDMAQoS
 }
 
 func buildHostPlan(ctx context.Context, spec dmsv1.DMSPlanSpec, data []byte, discover func(context.Context) (device.Inventory, error)) (*hostPlan, error) {
@@ -129,7 +130,17 @@ func buildHostPlan(ctx context.Context, spec dmsv1.DMSPlanSpec, data []byte, dis
 	if err != nil {
 		return nil, err
 	}
-	return &hostPlan{compiled: compiled, blueprint: blueprint, options: options, inventory: inventory}, nil
+	rdmaQoS, err := extractPlanRDMAQoS(data, compiled.Info())
+	if err != nil {
+		return nil, err
+	}
+	return &hostPlan{
+		compiled:  compiled,
+		blueprint: blueprint,
+		options:   options,
+		inventory: inventory,
+		rdmaQoS:   rdmaQoS,
+	}, nil
 }
 
 func (r *DMSPlanParamsReconciler) resolve(ctx context.Context, spec dmsv1.DMSPlanSpec, data []byte) (*dmsv1.TargetMap, error) {

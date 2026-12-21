@@ -1591,15 +1591,41 @@ func railIPAM(rt *v1alpha2.RailTopology) string {
 
 // railMetaPlugins returns the meta plugins configuration of the rail topology network.
 func railMetaPlugins(rt *v1alpha2.RailTopology, addVRF bool, spec *v1alpha2.SpectrumXRailPoolConfigSpec, host *hostPlan) string {
-	xgs := spec.XGS
-	if host != nil {
-		xgs, _ = host.compiled.Info().Parameters["SP_XGS"].(bool)
+	tos, includeToS := rdmaQoSToS, true
+	tc, includeTC := rdmaQoSTC, true
+
+	if !spec.UntrustedHost {
+		if host != nil {
+			if host.rdmaQoS.tos != nil {
+				if *host.rdmaQoS.tos == -1 {
+					includeToS = false
+				} else {
+					tos = *host.rdmaQoS.tos
+				}
+			}
+			if host.rdmaQoS.tc != nil {
+				if *host.rdmaQoS.tc == -1 {
+					includeTC = false
+				} else {
+					tc = *host.rdmaQoS.tc
+				}
+			} else {
+				xgs, _ := host.compiled.Info().Parameters["SP_XGS"].(bool)
+				includeTC = !xgs
+			}
+		} else {
+			includeTC = !spec.XGS
+		}
 	}
-	qos := fmt.Sprintf(`"tos": %d`, rdmaQoSToS)
-	if spec.UntrustedHost || !xgs {
-		qos += fmt.Sprintf(`,"tc": %d`, rdmaQoSTC)
+
+	var qosFields []string
+	if includeToS {
+		qosFields = append(qosFields, fmt.Sprintf(`"tos": %d`, tos))
 	}
-	metaPlugins := fmt.Sprintf(`{"type": "rdma", "rdmaQoS": {%s}, "args": {"cni": {"rdmaDeviceName": %q}}}`, qos, "rdma_"+rt.Name)
+	if includeTC {
+		qosFields = append(qosFields, fmt.Sprintf(`"tc": %d`, tc))
+	}
+	metaPlugins := fmt.Sprintf(`{"type": "rdma", "rdmaQoS": {%s}, "args": {"cni": {"rdmaDeviceName": %q}}}`, strings.Join(qosFields, ","), "rdma_"+rt.Name)
 	if addVRF {
 		metaPlugins += fmt.Sprintf(`, {"type": "vrf", "vrfname": %q}`, rt.Name)
 	}

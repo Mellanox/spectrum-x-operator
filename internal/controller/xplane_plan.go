@@ -6,11 +6,17 @@ package controller
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/yaml"
 
 	"github.com/Mellanox/spectrum-x-operator/api/v1alpha2"
 )
@@ -31,7 +38,392 @@ const (
 	patchPortsParam     = "xplane_patch_ports"
 	xplaneRuntimeDir    = "/var/run/openvswitch/spectrum-x"
 	xplanePersistentDir = "/var/lib/spectrum-x"
+	roceToSKnobPath     = "/nvidia/roce/tos"
+	tcMappingKnobPrefix = "/nvidia/qos/ets/tc-mapping/"
 )
+
+type planRDMAQoS struct {
+	tos       *int
+	tc        *int
+	paramKeys []string
+}
+
+type blueprintStep struct {
+	Type      string         `json:"type"`
+	Path      string         `json:"path"`
+	Condition string         `json:"condition"`
+	Values    map[string]any `json:"values"`
+}
+
+type blueprintFeature struct {
+	Name           string `json:"name"`
+	Stage          string `json:"stage"`
+	Condition      string `json:"condition"`
+	RequiredParams map[string]struct {
+		Default any `json:"default"`
+	} `json:"required_params"`
+	Steps []blueprintStep `json:"steps"`
+}
+
+type blueprintProfile struct {
+	Name     string              `json:"name"`
+	Extends  string              `json:"extends"`
+	Defaults map[string]any      `json:"defaults"`
+	Stages   map[string][]string `json:"stages"`
+}
+
+type blueprintQoSDoc struct {
+	Profiles map[string]blueprintProfile `json:"profiles"`
+	Features struct {
+		Common map[string]blueprintFeature `json:"common"`
+		Family map[string]blueprintFeature `json:"family"`
+	} `json:"features"`
+}
+
+func extractPlanRDMAQoS(data []byte, info plan.PlanInfo) (planRDMAQoS, error) {
+	if !bytes.Contains(data, []byte(roceToSKnobPath)) && !bytes.Contains(data, []byte(tcMappingKnobPrefix)) {
+		return planRDMAQoS{}, nil
+	}
+	var doc blueprintQoSDoc
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return planRDMAQoS{}, fmt.Errorf("parse blueprint for RDMA QoS: %w", err)
+	}
+
+	chain, features, defaults := resolveBlueprintProfile(&doc, info.Profile)
+	condNS := map[string]any{
+		"params":   info.Parameters,
+		"defaults": defaults,
+	}
+
+	var result planRDMAQoS
+	for i := len(chain) - 1; i >= 0; i-- {
+		for _, featName := range chain[i].Stages["configure"] {
+			feat, ok := features[featName]
+			if !ok || (feat.Stage != "" && feat.Stage != "configure") {
+				continue
+			}
+			if err := result.applyQoSFeature(featName, feat, condNS, info.Parameters); err != nil {
+				return planRDMAQoS{}, err
+			}
+		}
+	}
+	return result, nil
+}
+
+func blueprintItemName(name, key string) string {
+	if name != "" {
+		return name
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(key, ".yaml"), ".yml")
+}
+
+func resolveBlueprintProfile(doc *blueprintQoSDoc, profileName string) ([]blueprintProfile, map[string]blueprintFeature, map[string]any) {
+	profiles := make(map[string]blueprintProfile, len(doc.Profiles))
+	for k, p := range doc.Profiles {
+		profiles[blueprintItemName(p.Name, k)] = p
+	}
+	features := make(map[string]blueprintFeature, len(doc.Features.Common)+len(doc.Features.Family))
+	for _, group := range []map[string]blueprintFeature{doc.Features.Common, doc.Features.Family} {
+		for k, f := range group {
+			features[blueprintItemName(f.Name, k)] = f
+		}
+	}
+
+	var chain []blueprintProfile
+	for cur, visited := profileName, map[string]bool{}; cur != "" && !visited[cur]; {
+		visited[cur] = true
+		p, ok := profiles[cur]
+		if !ok {
+			break
+		}
+		chain = append(chain, p)
+		cur = p.Extends
+	}
+
+	defaults := make(map[string]any)
+	for i := len(chain) - 1; i >= 0; i-- {
+		for _, featName := range chain[i].Stages["configure"] {
+			if feat, ok := features[featName]; ok {
+				for k, decl := range feat.RequiredParams {
+					if decl.Default != nil {
+						defaults[k] = decl.Default
+					}
+				}
+			}
+		}
+		maps.Copy(defaults, chain[i].Defaults)
+	}
+	return chain, features, defaults
+}
+
+func (q *planRDMAQoS) recordParam(name string) {
+	if name != "" && !slices.Contains(q.paramKeys, name) {
+		q.paramKeys = append(q.paramKeys, name)
+	}
+}
+
+func (q *planRDMAQoS) recordCondParams(cond string) {
+	for _, m := range condParamPattern.FindAllStringSubmatch(cond, -1) {
+		q.recordParam(m[1])
+	}
+}
+
+func (q *planRDMAQoS) applyKnobValue(raw any, dst **int, field string, params map[string]any) error {
+	if raw == nil {
+		return nil
+	}
+	if s, ok := raw.(string); ok && strings.HasPrefix(s, "@params.") {
+		name := strings.TrimPrefix(s, "@params.")
+		q.recordParam(name)
+		val, exists := params[name]
+		if !exists || val == nil {
+			return fmt.Errorf("RDMA QoS %s references unset parameter %q", field, name)
+		}
+		v, ok := asInt(val)
+		if !ok {
+			return fmt.Errorf("RDMA QoS %s parameter %q has non-integer value %v", field, name, val)
+		}
+		*dst = &v
+		return nil
+	}
+	v, ok := asInt(raw)
+	if !ok {
+		return fmt.Errorf("RDMA QoS %s has non-integer value %v", field, raw)
+	}
+	*dst = &v
+	return nil
+}
+
+func (q *planRDMAQoS) applyQoSFeature(featName string, feat blueprintFeature, condNS, params map[string]any) error {
+	var qosSteps []blueprintStep
+	for _, step := range feat.Steps {
+		if step.Type == "knob" && (step.Path == roceToSKnobPath || strings.HasPrefix(step.Path, tcMappingKnobPrefix)) {
+			qosSteps = append(qosSteps, step)
+			q.recordCondParams(step.Condition)
+		}
+	}
+	if len(qosSteps) == 0 {
+		return nil
+	}
+	q.recordCondParams(feat.Condition)
+	if feat.Condition != "" {
+		active, err := evalBlueprintCondition(feat.Condition, condNS)
+		if err != nil {
+			return fmt.Errorf("feature %q condition: %w", featName, err)
+		}
+		if !active {
+			return nil
+		}
+	}
+	for _, step := range qosSteps {
+		if step.Condition != "" {
+			active, err := evalBlueprintCondition(step.Condition, condNS)
+			if err != nil {
+				return fmt.Errorf("feature %q knob %q condition: %w", featName, step.Path, err)
+			}
+			if !active {
+				continue
+			}
+		}
+		if step.Path == roceToSKnobPath {
+			if err := q.applyKnobValue(step.Values["value"], &q.tos, step.Path+"/value", params); err != nil {
+				return err
+			}
+		}
+		if err := q.applyKnobValue(step.Values["traffic-class"], &q.tc, step.Path+"/traffic-class", params); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var (
+	condParamPattern = regexp.MustCompile(`@params\.(\w+)`)
+	condTokenPattern = regexp.MustCompile(`"(?:\\.|[^"\\])*"|'((?:\\.|[^'\\])*)'|@(\w+(?:\.\w+)+)|\b(?:and|or|not|True|False)\b`)
+)
+
+func translateBlueprintCondition(condition string) string {
+	return condTokenPattern.ReplaceAllStringFunc(condition, func(tok string) string {
+		switch {
+		case strings.HasPrefix(tok, `"`):
+			return tok
+		case strings.HasPrefix(tok, `'`):
+			return strconv.Quote(tok[1 : len(tok)-1])
+		case strings.HasPrefix(tok, "@"):
+			return tok[1:]
+		case tok == "and":
+			return "&&"
+		case tok == "or":
+			return "||"
+		case tok == "not":
+			return "!"
+		case tok == "True":
+			return "true"
+		case tok == "False":
+			return "false"
+		default:
+			return tok
+		}
+	})
+}
+
+func evalBlueprintCondition(condition string, ns map[string]any) (bool, error) {
+	parsed, err := parser.ParseExpr(translateBlueprintCondition(condition))
+	if err != nil {
+		return false, fmt.Errorf("parse condition %q: %w", condition, err)
+	}
+	val, ok := evalCondExpr(fixNotPrecedence(parsed), ns)
+	if !ok {
+		return false, fmt.Errorf("evaluate condition %q: unsupported expression", condition)
+	}
+	b, ok := val.(bool)
+	if !ok {
+		return false, fmt.Errorf("condition %q did not evaluate to bool: %T", condition, val)
+	}
+	return b, nil
+}
+
+// fixNotPrecedence lowers unary `!` below comparisons so Python-style
+// `not a == b` evaluates as `!(a == b)` instead of Go's `(!a) == b`.
+func fixNotPrecedence(node ast.Expr) ast.Expr {
+	switch n := node.(type) {
+	case *ast.ParenExpr:
+		n.X = fixNotPrecedence(n.X)
+	case *ast.UnaryExpr:
+		n.X = fixNotPrecedence(n.X)
+	case *ast.BinaryExpr:
+		n.X = fixNotPrecedence(n.X)
+		n.Y = fixNotPrecedence(n.Y)
+		if n.Op != token.LAND && n.Op != token.LOR {
+			if u, ok := n.X.(*ast.UnaryExpr); ok && u.Op == token.NOT {
+				n.X = u.X
+				return &ast.UnaryExpr{Op: token.NOT, X: fixNotPrecedence(n)}
+			}
+		}
+	}
+	return node
+}
+
+func evalCondExpr(node ast.Expr, ns map[string]any) (any, bool) {
+	switch n := node.(type) {
+	case *ast.ParenExpr:
+		return evalCondExpr(n.X, ns)
+	case *ast.UnaryExpr:
+		v, ok := evalCondExpr(n.X, ns)
+		if !ok {
+			return nil, false
+		}
+		if n.Op == token.NOT {
+			b, ok := v.(bool)
+			return !b, ok
+		}
+		if n.Op == token.SUB {
+			if i, ok := asInt(v); ok {
+				return -i, true
+			}
+		}
+	case *ast.BinaryExpr:
+		if n.Op == token.LAND || n.Op == token.LOR {
+			lv, ok := evalCondExpr(n.X, ns)
+			lb, bok := lv.(bool)
+			if !ok || !bok {
+				return nil, false
+			}
+			if (n.Op == token.LAND && !lb) || (n.Op == token.LOR && lb) {
+				return lb, true
+			}
+			return evalCondExpr(n.Y, ns)
+		}
+		lv, lok := evalCondExpr(n.X, ns)
+		rv, rok := evalCondExpr(n.Y, ns)
+		if !lok || !rok {
+			return nil, false
+		}
+		return compareCondValues(lv, rv, n.Op)
+	case *ast.Ident:
+		switch n.Name {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
+		case "None", "nil":
+			return nil, true
+		default:
+			v, ok := ns[n.Name]
+			return v, ok
+		}
+	case *ast.SelectorExpr:
+		base, ok := evalCondExpr(n.X, ns)
+		if !ok {
+			return nil, false
+		}
+		if m, ok := base.(map[string]any); ok {
+			return m[n.Sel.Name], true
+		}
+	case *ast.BasicLit:
+		switch n.Kind {
+		case token.INT:
+			i, err := strconv.Atoi(n.Value)
+			return i, err == nil
+		case token.STRING:
+			s, err := strconv.Unquote(n.Value)
+			return s, err == nil
+		}
+	}
+	return nil, false
+}
+
+func compareCondValues(left, right any, op token.Token) (bool, bool) {
+	if li, lok := asInt(left); lok {
+		if ri, rok := asInt(right); rok {
+			switch op {
+			case token.EQL:
+				return li == ri, true
+			case token.NEQ:
+				return li != ri, true
+			case token.LSS:
+				return li < ri, true
+			case token.LEQ:
+				return li <= ri, true
+			case token.GTR:
+				return li > ri, true
+			case token.GEQ:
+				return li >= ri, true
+			}
+		}
+	}
+	switch op {
+	case token.EQL:
+		return reflect.DeepEqual(left, right), true
+	case token.NEQ:
+		return !reflect.DeepEqual(left, right), true
+	}
+	return false, false
+}
+
+func asInt(raw any) (int, bool) {
+	switch v := raw.(type) {
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	case int32:
+		return int(v), true
+	case float64:
+		if float64(int(v)) == v {
+			return int(v), true
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n), true
+		}
+	case string:
+		if n, err := strconv.Atoi(v); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
 
 func xplanePatchNames(railBridge string) (string, string) {
 	return "patch-xplane-to-" + railBridge, "patch-" + railBridge + "-to-xplane"
@@ -211,7 +603,7 @@ func (r *SpectrumXRailPoolConfigHostFlowsReconciler) poolHostPlan(ctx context.Co
 		return nil, err
 	}
 	// Workers must agree on shared SR-IOV pool and OVSNetwork settings.
-	for _, key := range []string{"ovs_other_config", "SP_XGS"} {
+	for _, key := range append([]string{"ovs_other_config", "SP_XGS"}, host.rdmaQoS.paramKeys...) {
 		if _, found := target.Defaults[key]; found {
 			return nil, fmt.Errorf("%s is pool-wide and cannot be set in target map defaults", key)
 		}
