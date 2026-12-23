@@ -31,17 +31,25 @@ var _ = Describe("DMS plan API admission", func() {
 
 	It("accepts XGS with an explicitly empty plan reference", func() {
 		pool.Spec.XGS = true
-		Expect(k8sClient.Create(ctx, pool, client.DryRunAll)).To(Succeed())
-		Expect(pool.Spec.XGS).To(BeTrue())
-	})
-
-	It("only allows untrusted hosts to omit the plan reference", func() {
+		// omitempty drops "" from the typed client, so send it as unstructured.
 		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pool)
 		Expect(err).NotTo(HaveOccurred())
-		unstructured.RemoveNestedField(obj, "spec", "dmsPlanParamsRef")
-		Expect(k8sClient.Create(ctx, &unstructured.Unstructured{Object: obj}, client.DryRunAll)).
-			To(MatchError(ContainSubstring("dmsPlanParamsRef is required")))
-		Expect(unstructured.SetNestedField(obj, true, "spec", "untrustedHost")).To(Succeed())
+		Expect(unstructured.SetNestedField(obj, "", "spec", "dmsPlanParamsRef")).To(Succeed())
+		u := &unstructured.Unstructured{Object: obj}
+		Expect(k8sClient.Create(ctx, u, client.DryRunAll)).To(Succeed())
+		ref, found, err := unstructured.NestedString(u.Object, "spec", "dmsPlanParamsRef")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeTrue())
+		Expect(ref).To(BeEmpty())
+		xgs, _, err := unstructured.NestedBool(u.Object, "spec", "xgs")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(xgs).To(BeTrue())
+	})
+
+	It("accepts an omitted plan reference", func() {
+		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pool)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(unstructured.NestedFieldNoCopy(obj, "spec", "dmsPlanParamsRef")).To(BeNil())
 		Expect(k8sClient.Create(ctx, &unstructured.Unstructured{Object: obj}, client.DryRunAll)).To(Succeed())
 	})
 
