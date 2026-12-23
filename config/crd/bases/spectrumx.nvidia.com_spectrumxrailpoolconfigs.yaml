@@ -51,7 +51,8 @@ spec:
               dmsPlanParamsRef:
                 description: |-
                   DMSPlanParamsRef selects the same-namespace DMS plan supplying xplane configuration.
-                  Set it to "" for OVS without a plan. Untrusted hosts may omit it.
+                  When omitted or empty, no plan is used and the operator assumes 26.10.0
+                  compatibility (existing OVS configuration).
                 type: string
               draEnabled:
                 default: true
@@ -157,9 +158,6 @@ spec:
             - numVfs
             - railTopology
             type: object
-            x-kubernetes-validations:
-            - message: dmsPlanParamsRef is required unless untrustedHost is true
-              rule: self.untrustedHost || has(self.dmsPlanParamsRef)
           status:
             description: SpectrumXRailPoolConfigStatus defines the observed state
               of SpectrumXRailPoolConfig.
