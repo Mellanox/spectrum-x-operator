@@ -6,7 +6,6 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: spectrumxrailpoolconfig-sample
 spec:
-  dmsPlanParamsRef: ""
   numVfs: 1
   railTopology:
     - name: rail0

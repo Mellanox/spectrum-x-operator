@@ -56,12 +56,12 @@ type RailTopology struct {
 }
 
 // SpectrumXRailPoolConfigSpec defines the desired state of SpectrumXRailPoolConfig.
-// +kubebuilder:validation:XValidation:rule="self.untrustedHost || has(self.dmsPlanParamsRef)",message="dmsPlanParamsRef is required unless untrustedHost is true"
 type SpectrumXRailPoolConfigSpec struct {
 	// DMSPlanParamsRef selects the same-namespace DMS plan supplying xplane configuration.
-	// Set it to "" for OVS without a plan. Untrusted hosts may omit it.
+	// When omitted or empty, no plan is used and the operator assumes 26.10.0
+	// compatibility (existing OVS configuration).
 	// +optional
-	DMSPlanParamsRef string `json:"dmsPlanParamsRef"`
+	DMSPlanParamsRef string `json:"dmsPlanParamsRef,omitempty"`
 	// XGS omits the RDMA traffic class from OVSNetworks without a plan.
 	// With a plan, the resolved SP_XGS parameter controls this instead.
 	// +optional
