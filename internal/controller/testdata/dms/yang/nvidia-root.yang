@@ -26,5 +26,20 @@ module nvidia-root {
         leaf enabled { type boolean; }
       }
     }
+    container roce {
+      container tos {
+        leaf value { type int16; }
+        leaf traffic-class { type int16; }
+      }
+    }
+    container qos {
+      container ets {
+        list tc-mapping {
+          key "priority";
+          leaf priority { type uint8; }
+          leaf traffic-class { type int16; }
+        }
+      }
+    }
   }
 }
