@@ -379,10 +379,13 @@ var _ = Describe("plan-sourced xplane configuration", func() {
 		updateBlueprint := func(extraSteps []map[string]any) {
 			var doc map[string]any
 			Expect(yaml.Unmarshal([]byte(blueprint.Data[blueprintDataKey]), &doc)).To(Succeed())
-			feature := doc["features"].(map[string]any)["family"].(map[string]any)["runtime.yaml"].(map[string]any)
-			reqParams := feature["required_params"].(map[string]any)
-			reqParams["roce_tos"] = map[string]any{"type": "int", "default": 48}
-			reqParams["roce_tc"] = map[string]any{"type": "int", "default": 32}
+			family := doc["features"].(map[string]any)["family"].(map[string]any)
+			for _, name := range []string{"prepare.yaml", "runtime.yaml"} {
+				reqParams := family[name].(map[string]any)["required_params"].(map[string]any)
+				reqParams["roce_tos"] = map[string]any{"type": "int", "default": 48}
+				reqParams["roce_tc"] = map[string]any{"type": "int", "default": 32}
+			}
+			feature := family["runtime.yaml"].(map[string]any)
 			baseStep := map[string]any{"type": "knob", "path": "/nvidia/cc/slot/[0]", "values": map[string]any{"enabled": true}}
 			steps := append([]any{baseStep}, func() []any {
 				out := make([]any, len(extraSteps))
